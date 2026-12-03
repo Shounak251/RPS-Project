@@ -1,0 +1,797 @@
+<<md>>
+## 4. Results
+
+### 4.1 User guide
+
+Run all cells above once. The detector and the trained classifier are then in memory, and the functions below cover normal use.
+
+| Task | Call |
+|---|---|
+| Analyse a Stage-1 photo and get a recommendation | `run_on_image("path/to/photo.jpg")` |
+| Same, but keep the sampled choice private | `run_on_image("photo.jpg", private=True)`, then `reveal(last)` |
+| Judge a Stage-2 photo (one hand each) | `judge_image("path/to/stage2.jpg")` |
+| Play live with a webcam (browser camera in Colab) | set `USE_WEBCAM = True` at the top and run Section 4.9 |
+| Evaluate your own labelled photos | put them in `data/real_test/images/`, fill `data/real_test/labels.csv`, run Section 4.6 |
+
+Tips for good photos. Use the setup of Section 3.2. Keep all four hands fully inside the frame and apart from each other. Light the table evenly, and avoid strong backlight from a window behind the opponent. A plain table works best. Fingers should point clearly toward the other player. The system warns when its two player-assignment rules disagree. It also warns when a shape has low confidence, and then the photo should be retaken.
+
+Each call to `run_on_image` draws a fresh random sample. Running the same photo twice can therefore give different recommendations, and over many runs the frequencies match the displayed probabilities. That is intended. Use `RPS1System(..., seed=k)` for a repeatable sequence of draws.
+
+<<code>>
+DEPLOYED_PREBLUR = BEST_PREBLUR                           # chosen on validation scenes in Section 3.10
+detector = HandDetector(config="quads", preblur_sigma=DEPLOYED_PREBLUR)
+system = RPS1System(detector, classifier, seed=None)      # fresh randomness for real play
+last = None
+
+def run_on_image(path, private=PRIVATE_MODE, show=True):
+    """Stage 1: photo -> game state -> probabilities -> sampled recommendation."""
+    global last
+    rgb = load_rgb(path)
+    scene = system.analyze(rgb)
+    rec = system.recommend(scene)
+    last = (rgb, scene, rec)
+    if show:
+        show_recommendation(rgb, scene, rec, hide_choice=private)
+        plt.show()
+    if rec is not None and not private:
+        print(rec.describe())
+    return scene, rec
+
+def reveal(state=None):
+    """Show the sampled recommendation after both players have committed."""
+    rgb, scene, rec = state or last
+    show_recommendation(rgb, scene, rec, hide_choice=False); plt.show()
+    print(rec.describe())
+
+def judge_image(path, show=True):
+    """Stage 2: photo of the two remaining hands -> winner."""
+    rgb = load_rgb(path)
+    out = system.judge(rgb)
+    if show:
+        fig, ax = plt.subplots(figsize=(7, 5))
+        draw_scene(ax, rgb, out["scene"])
+        ax.set_title(out.get("verdict", out.get("message", "")))
+        plt.show()
+    return out
+
+<<md>>
+### 4.2 Demonstration on the five sample images
+
+The five demonstration images and their expected labels are in `sample_images/`. Labels follow image position. `self_left` and `self_right` are our hands from left to right, which with our camera setup are our physical left and right hands. `opp_left` and `opp_right` are the opponent's hands from left to right in the image.
+
+> TEAM TODO: the five images currently in `sample_images/` are placeholder composites made from held-out dataset hands, so the notebook runs end to end. Replace them with five photos your team takes with the Section 3.2 setup, keep the file names `sample_1.jpg` to `sample_5.jpg`, and update `expected_labels.csv`. Try to cover the three subgame types and at least one identical pair.
+
+The placeholders were drawn and checked with an earlier version of the detector that had no noise pre-filter, and the third one needed a second draw. With the deployed detector, sample 1 loses our scissors hand against the wood-grain background. The system then gives no recommendation and states that it found three hands instead of four. We kept this case on purpose, because it shows the intended safe behaviour when perception fails. Section 4.5 measures how often this happens.
+
+<<code>>
+expected = pd.read_csv(SAMPLE_DIR / "expected_labels.csv")
+demo_system = RPS1System(detector, classifier, seed=SEED)       # seeded so the report is reproducible
+demo_rows = []
+for _, r in expected.iterrows():
+    rgb = load_rgb(SAMPLE_DIR / r["image"])
+    scene = demo_system.analyze(rgb)
+    rec = demo_system.recommend(scene)
+    got = scene.labels_by_slot()
+    row = {"image": r["image"]}
+    for slot in ["self_left", "self_right", "opp_left", "opp_right"]:
+        row[f"{slot} (exp/got)"] = f"{r[slot]} / {got.get(slot, '-')}"
+    row["all correct"] = all(got.get(s) == r[s] for s in ["self_left", "self_right", "opp_left", "opp_right"])
+    row["P(keep LEFT)"] = None if rec is None else round(rec.hand_probs[0], 3)
+    row["value"] = None if rec is None else round(rec.value, 3)
+    row["sampled action"] = "-" if rec is None else rec.describe()
+    row["status"] = scene.message
+    demo_rows.append(row)
+    show_recommendation(rgb, scene, rec)
+    plt.show()
+pd.DataFrame(demo_rows)
+
+<<md>>
+### 4.3 Strategy verification with known hand shapes
+
+These tests use no images, so any error here would be a decision error and not a perception error.
+
+#### 4.3.1 Every Stage-2 subgame
+
+The table solves all thirty-six combinations of unordered displays twice, once with linear programming and once with the closed form. It reports the largest difference between the two strategy vectors and the exploitability, meaning the most either player could gain by deviating.
+
+<<code>>
+def subgame_type(a, b):
+    if a[0] == a[1] or b[0] == b[1]:
+        return "C (identical pair)"
+    return "A (same pair)" if set(a) == set(b) else "B (different pairs)"
+
+rows = []
+for a in PAIRS:
+    for b in PAIRS:
+        lp, cf = solve_stage2(a, b, "lp"), solve_stage2(a, b, "cf")
+        rows.append({"you": a, "opponent": b, "type": subgame_type(a, b),
+                     "your keep probabilities": ", ".join(f"{SHAPE_NAMES[r]} {p:.3f}" for r, p in lp.row_probs().items()),
+                     "opponent keep probabilities": ", ".join(f"{SHAPE_NAMES[c]} {q:.3f}" for c, q in lp.col_probs().items()),
+                     "value (LP)": lp.value, "value (closed form)": cf.value,
+                     "max |x_LP - x_CF|": float(np.abs(lp.x - cf.x).max()),
+                     "exploitability": max(exploitability(lp))})
+subgames = pd.DataFrame(rows)
+print("largest LP vs closed-form difference in value:", np.abs(subgames["value (LP)"] - subgames["value (closed form)"]).max())
+print("largest exploitability over all 36 subgames:", subgames["exploitability"].max())
+subgames.style.format({"value (LP)": "{:+.3f}", "value (closed form)": "{:+.3f}",
+                       "max |x_LP - x_CF|": "{:.1e}", "exploitability": "{:.1e}"})
+
+<<md>>
+#### 4.3.2 The Stage-1 game
+
+<<code>>
+V = stage1_matrix()
+surv_rows, surv_cols, log = iterated_dominance(V, PAIRS)
+s1 = solve_zero_sum_lp(V)
+print("Iterated dominance:"); [print("  ", line) for line in log]
+print("Surviving displays:", surv_rows)
+print("Optimal Stage-1 mixture (LP):", {k: round(float(p), 4) + 0.0 for k, p in zip(PAIRS, s1.x)}, " value =", round(s1.value, 6))
+print("Skew-symmetric:", np.allclose(V, -V.T))
+print("Payoff of each display against the equilibrium mixture:",
+      {k: round(float(V[i] @ s1.y), 4) + 0.0 for i, k in enumerate(PAIRS)})
+
+fig, ax = plt.subplots(figsize=(6.2, 5))
+ax.imshow(V, cmap="Greys", vmin=-1.6, vmax=1.6)
+for i in range(6):
+    for j in range(6):
+        val = V[i, j]
+        txt = "+1/3" if np.isclose(val, 1 / 3) else ("-1/3" if np.isclose(val, -1 / 3) else f"{val:+.0f}")
+        ax.text(j, i, txt, ha="center", va="center", fontsize=10,
+                color="white" if val > 0.6 else "black")
+ax.set_xticks(range(6)); ax.set_xticklabels(PAIRS); ax.set_yticks(range(6)); ax.set_yticklabels(PAIRS)
+ax.set_xlabel("opponent's display"); ax.set_ylabel("your display")
+ax.set_title("Stage-1 matrix of subgame values (your payoff)")
+plt.tight_layout(); plt.show()
+
+<<md>>
+#### 4.3.3 Do the sampled recommendations follow the probabilities?
+
+We call `recommend` many times on the project example. We show Paper + Scissors (Paper in the left hand) and the opponent shows Paper + Rock. The optimal probability of keeping the left (Paper) hand is two thirds. We record the running frequency, its 95 % Wilson interval and a chi-square goodness-of-fit test. We repeat the check for an identical-pair case, where each hand should be kept half the time, and for a Type A case, where the choice is deterministic.
+
+<<code>>
+N_DRAWS = 2_500 if QUICK_RUN else 10_000
+rng = np.random.default_rng(SEED)
+checks = [(("P", "S"), ("P", "R"), "Type B (project example)"),
+          (("R", "R"), ("P", "S"), "identical own pair"),
+          (("R", "P"), ("P", "R"), "Type A (same pair)")]
+rows, traces = [], {}
+for mine, opp, label in checks:
+    keeps = np.array([recommend(mine, opp, rng).keep_index for _ in range(N_DRAWS)])
+    target = solve_stage2(mine, opp)
+    p_left = 0.5 if mine[0] == mine[1] else target.row_probs()[mine[0]]
+    k = int((keeps == 0).sum())
+    phat, lo, hi = wilson_ci(k, N_DRAWS)
+    if 0 < p_left < 1:
+        chi2, pval = stats.chisquare([k, N_DRAWS - k], [p_left * N_DRAWS, (1 - p_left) * N_DRAWS])
+    else:
+        chi2, pval = float("nan"), float("nan")
+    rows.append({"case": label, "you": "".join(mine), "opponent": "".join(opp), "target P(keep LEFT)": p_left,
+                 "observed": phat, "95% CI low": lo, "95% CI high": hi, "chi-square p-value": pval})
+    traces[label] = (np.cumsum(keeps == 0) / np.arange(1, N_DRAWS + 1), p_left)
+display(pd.DataFrame(rows).style.format(precision=4))
+
+fig, ax = plt.subplots(figsize=(9, 3.6))
+n = np.arange(1, N_DRAWS + 1)
+for k, (label, (tr, p0)) in enumerate(traces.items()):
+    ax.plot(n, tr, ls=LINESTYLES[k], lw=1.5, label=label)
+    if 0 < p0 < 1:
+        band = 1.96 * np.sqrt(p0 * (1 - p0) / n)
+        ax.fill_between(n, p0 - band, p0 + band, color="0.85", lw=0)
+    ax.axhline(p0, lw=0.8, ls=":")
+ax.set_xscale("log"); ax.set_ylim(-0.05, 1.05)
+ax.set_xlabel("number of sampled recommendations"); ax.set_ylabel("running frequency of keeping LEFT")
+ax.legend(fontsize=8, loc="lower right"); plt.tight_layout(); plt.show()
+
+<<md>>
+#### 4.3.4 Expected payoff against different opponents
+
+First we hold the displays fixed at the project example (we show PS, the opponent shows PR) and play each of our Stage-2 policies against several opponent policies. For each pairing the table gives the exact expected payoff from enumeration and a Monte Carlo estimate with a 95 % interval. The opponents are the equilibrium player, the "safe" player who never risks a loss, a uniformly random player, a naive greedy player who assumes we keep either hand half the time, and an oracle that best-responds to our own policy.
+
+<<code>>
+N_SIM = 5_000 if QUICK_RUN else 20_000
+fixed = (("P", "S"), ("P", "R"))
+ours = [NashPolicy(), SafePolicy(), UniformPolicy(), GreedyPolicy()]
+rows = []
+rng = np.random.default_rng(SEED + 1)
+
+class _Fixed(Stage1Policy):
+    def __init__(self, pair): self.pair = pair
+    def dist(self): return {"".join(self.pair): 1.0}
+
+for me in ours:
+    opponents = [NashPolicy(), SafePolicy(), UniformPolicy(), GreedyPolicy(), BestResponsePolicy(me)]
+    for opp in opponents:
+        exact = exact_round_value(_Fixed(fixed[0]), me, _Fixed(fixed[1]), opp)
+        pay = simulate_rounds(None, me, None, opp, N_SIM, rng, fixed=fixed)
+        m, lo, hi = mean_ci(pay)
+        rows.append({"your policy": me.name, "opponent policy": opp.name.replace(me.name, "you"),
+                     "exact E[payoff]": exact, "simulated mean": m, "95% CI": f"[{lo:+.3f}, {hi:+.3f}]",
+                     "exact inside CI": lo <= exact <= hi})
+sub_tab = pd.DataFrame(rows)
+display(sub_tab.style.format({"exact E[payoff]": "{:+.3f}", "simulated mean": "{:+.3f}"}))
+
+pivot = sub_tab.pivot(index="opponent policy", columns="your policy", values="exact E[payoff]")
+pivot.loc["worst case"] = pivot.min()
+pivot.style.format("{:+.3f}", na_rep="(row 'you')")
+
+<<md>>
+Next we simulate complete rounds: Stage-1 display and Stage-2 choice, for our full equilibrium strategy and for simpler alternatives, against several opponent types. We also record the win, tie and loss frequencies for the equilibrium against itself. Section 2.8 predicted these values.
+
+<<code>>
+players = {
+    "Nash display + Nash keep": (NashStage1(), NashPolicy()),
+    "Uniform display + Safe keep": (UniformStage1(), SafePolicy()),
+    "Uniform display + Uniform keep": (UniformStage1(), UniformPolicy()),
+}
+opponents = {
+    "Nash display + Nash keep": (NashStage1(), NashPolicy()),
+    "Uniform display + Uniform keep": (UniformStage1(), UniformPolicy()),
+    "Biased display + Safe keep": (BiasedStage1(), SafePolicy()),
+    "Uniform display + Greedy keep": (UniformStage1(), GreedyPolicy()),
+}
+rows = []
+rng = np.random.default_rng(SEED + 2)
+for pname, (s1m, s2m) in players.items():
+    for oname, (s1o, s2o) in opponents.items():
+        exact = exact_round_value(s1m, s2m, s1o, s2o)
+        pay = simulate_rounds(s1m, s2m, s1o, s2o, N_SIM, rng)
+        m, lo, hi = mean_ci(pay)
+        rows.append({"you": pname, "opponent": oname, "exact E[payoff]": exact, "simulated mean": m,
+                     "95% CI": f"[{lo:+.3f}, {hi:+.3f}]", "win": (pay > 0).mean(), "tie": (pay == 0).mean(),
+                     "loss": (pay < 0).mean()})
+full_tab = pd.DataFrame(rows)
+display(full_tab.style.format({"exact E[payoff]": "{:+.3f}", "simulated mean": "{:+.3f}",
+                               "win": "{:.3f}", "tie": "{:.3f}", "loss": "{:.3f}"}))
+print("Predicted for Nash vs Nash: win = loss = 5/27 =", round(5 / 27, 4), ", tie = 17/27 =", round(17 / 27, 4))
+
+fig, ax = plt.subplots(figsize=(11, 3.8))
+opp_names = list(opponents)
+width = 0.26
+for k, pname in enumerate(players):
+    sub = full_tab[full_tab["you"] == pname].set_index("opponent").loc[opp_names]
+    x = np.arange(len(opp_names)) + (k - 1) * width
+    bw_bar(ax, x, sub["exact E[payoff]"], i=k, width=width, label=pname)
+ax.axhline(0, lw=1)
+ax.set_xticks(np.arange(len(opp_names))); ax.set_xticklabels([o.replace(" + ", "\n+ ") for o in opp_names], fontsize=8)
+ax.set_ylabel("expected payoff per round (you)")
+ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+
+<<md>>
+#### 4.3.5 Exploiting and being exploited: an adaptive opponent
+
+An equilibrium strategy guarantees the game value but does not exploit mistakes. Here both players use the equilibrium display, and we vary the Stage-2 behaviour. An adaptive learner counts the opponent's past choices in each situation and best-responds to those frequencies. We run twenty independent matches of several thousand rounds for each pairing and plot the running mean payoff, with a band of plus or minus two standard errors across matches.
+
+<<code>>
+T = 1_000 if QUICK_RUN else 3_000
+RUNS = 8 if QUICK_RUN else 20
+pairings = [("Nash keep (you) vs adaptive learner", NashPolicy, FictitiousPlayPolicy),
+            ("Safe keep (you) vs adaptive learner", SafePolicy, FictitiousPlayPolicy),
+            ("Adaptive learner (you) vs Safe keep", FictitiousPlayPolicy, SafePolicy),
+            ("Nash keep (you) vs Safe keep", NashPolicy, SafePolicy)]
+fig, ax = plt.subplots(figsize=(10, 4.2))
+summary = []
+for k, (label, Me, Opp) in enumerate(pairings):
+    curves = []
+    for r in range(RUNS):
+        rng = np.random.default_rng(SEED + 100 + r)
+        pay = simulate_rounds(NashStage1(), Me(), NashStage1(), Opp(), T, rng)
+        curves.append(np.cumsum(pay) / np.arange(1, T + 1))
+    C = np.array(curves)
+    mean, se = C.mean(axis=0), C.std(axis=0, ddof=1) / np.sqrt(RUNS)
+    t = np.arange(1, T + 1)
+    ax.plot(t, mean, ls=LINESTYLES[k], lw=1.8, label=label)
+    ax.fill_between(t, mean - 2 * se, mean + 2 * se, color="0.88", lw=0)
+    last_half = C[:, T // 2:].mean(axis=1)
+    summary.append({"pairing": label, "mean payoff, second half": last_half.mean(),
+                    "SE across runs": last_half.std(ddof=1) / np.sqrt(RUNS)})
+ax.axhline(0, lw=0.8, ls=":")
+ax.set_xscale("log"); ax.set_xlabel("round"); ax.set_ylabel("running mean payoff (you)")
+ax.legend(fontsize=8, loc="lower right"); plt.tight_layout(); plt.show()
+pd.DataFrame(summary).style.format(precision=3)
+
+<<md>>
+### 4.4 Hand-shape classifier on held-out real hands
+
+#### 4.4.1 Data and detection
+
+The held-out test photos are processed at the same four rotations as the training photos. Rotations of one and three quarter turns correspond to the opponent's and our orientation in the game. A hand that MediaPipe fails to find cannot be classified, so we report detection and classification separately and also end to end.
+
+<<code>>
+folder_code = {"rock": "R", "paper": "P", "scissors": "S"}
+test_files, test_labels = [], []
+for name, code in folder_code.items():
+    for f in sorted((DATA_DIR / "rps_test_hands" / name).glob("*.jpg")):
+        test_files.append(f); test_labels.append(code)
+test_labels = np.array(test_labels)
+t0 = time.perf_counter()
+test_tab = extract_landmark_table(test_files, test_labels, rotations=(0, 1, 2, 3))
+print(f"test photos: {len(test_files)}  rotated views: {len(test_tab['detected'])}  "
+      f"extraction time: {time.perf_counter() - t0:.1f} s")
+tdet = test_tab["detected"]
+rot_names = {0: "0 (fingers left)", 1: "90 (fingers down, opponent)", 2: "180 (fingers right)", 3: "270 (fingers up, you)"}
+rows = []
+for q in range(4):
+    for c in "RPS":
+        m = (test_tab["rot"] == q) & (test_tab["label"] == c)
+        k, n = int(tdet[m].sum()), int(m.sum())
+        rows.append({"rotation (deg)": rot_names[q], "class": SHAPE_NAMES[c], "detected": k, "views": n,
+                     "rate": k / n})
+det_tab = pd.DataFrame(rows).pivot(index="rotation (deg)", columns="class", values="rate")
+p, lo, hi = wilson_ci(int(tdet.sum()), len(tdet))
+print(f"overall single-hand detection rate: {p:.3f}  (95% CI {lo:.3f} to {hi:.3f})")
+det_tab.style.format("{:.3f}")
+
+<<md>>
+#### 4.4.2 Classification accuracy
+
+<<code>>
+X_test = np.array([feature_vector(w) for w in test_tab["world"][tdet]])
+y_test = test_tab["label"][tdet]
+rot_test = test_tab["rot"][tdet]
+pred = np.array([classifier.classify(w)[0] for w in test_tab["world"][tdet]])
+conf = np.array([classifier.classify(w)[1].max() for w in test_tab["world"][tdet]])
+
+k = int((pred == y_test).sum()); n = len(y_test)
+p, lo, hi = wilson_ci(k, n)
+k2 = int((pred == y_test).sum()); n2 = len(tdet)
+pe, loe, hie = wilson_ci(k2, n2)
+print(f"chosen model: {CHOSEN}")
+print(f"accuracy on detected hands: {k}/{n} = {p:.4f}  (95% CI {lo:.4f} to {hi:.4f})")
+print(f"end-to-end accuracy (misses count as errors): {k2}/{n2} = {pe:.4f}  (95% CI {loe:.4f} to {hie:.4f})")
+print(f"predictions below the reject threshold: {(conf < classifier.reject_below).sum()}")
+
+rows = []
+for q in range(4):
+    m = rot_test == q
+    kk, nn = int((pred[m] == y_test[m]).sum()), int(m.sum())
+    pp, l, h = wilson_ci(kk, nn)
+    rows.append({"rotation": rot_names[q], "correct": kk, "n": nn, "accuracy": pp, "95% CI": f"[{l:.4f}, {h:.4f}]"})
+display(pd.DataFrame(rows).style.format({"accuracy": "{:.4f}"}))
+print(classification_report(y_test, pred, labels=list("RPS"), target_names=["Rock", "Paper", "Scissors"], digits=4))
+
+# Confusion matrix including missed detections as a fourth 'not detected' column.
+labels_all = test_tab["label"]
+pred_all = np.full(len(labels_all), "miss", dtype=object)
+pred_all[tdet] = pred
+cm = np.array([[np.sum((labels_all == t) & (pred_all == p_)) for p_ in ["R", "P", "S", "miss"]] for t in "RPS"])
+fig, ax = plt.subplots(figsize=(5.6, 4.2))
+ax.imshow(cm / cm.sum(axis=1, keepdims=True), cmap="Greys", vmin=0, vmax=1.3)
+for i in range(3):
+    for j in range(4):
+        ax.text(j, i, cm[i, j], ha="center", va="center", fontsize=11,
+                color="white" if cm[i, j] / cm[i].sum() > 0.6 else "black")
+ax.set_xticks(range(4)); ax.set_xticklabels(["Rock", "Paper", "Scissors", "not\ndetected"])
+ax.set_yticks(range(3)); ax.set_yticklabels(["Rock", "Paper", "Scissors"])
+ax.set_xlabel("predicted"); ax.set_ylabel("true"); ax.set_title("Held-out hands, all rotations")
+plt.tight_layout(); plt.show()
+
+<<md>>
+#### 4.4.3 Was the model choice important?
+
+The model was chosen by cross-validation on training data only. For information, the table shows how every candidate does on the test data. A spread inside the confidence intervals means the choice of classifier hardly matters once the features are invariant. That points to detection, not classification, as the part to improve.
+
+<<code>>
+rows = []
+for name, model in CANDIDATES.items():
+    m = model.fit(X_train, y_train)
+    pr = m.predict(X_test)
+    kk = int((pr == y_test).sum())
+    pp, l, h = wilson_ci(kk, len(y_test))
+    rows.append({"model": name, "test accuracy (detected hands)": pp, "95% CI": f"[{l:.4f}, {h:.4f}]",
+                 "errors": len(y_test) - kk, "chosen": name == CHOSEN})
+pd.DataFrame(rows).set_index("model").style.format({"test accuracy (detected hands)": "{:.4f}"})
+
+<<md>>
+#### 4.4.4 Why not a pixel classifier? A controlled comparison
+
+Many online tutorials for this dataset train a convolutional network or a support vector machine directly on pixels. To test whether such a model would survive in our setting, we train a classic pixel pipeline, HOG features [8] with logistic regression, on the same training photos. One version uses the original orientation only. The other is trained on all four rotations. Both are evaluated next to our landmark pipeline on the same held-out photos under four conditions.
+
+1. Original: the test photos as captured.
+2. Rotated: turned to the in-game orientations (fingers up or down).
+3. New background: the green background replaced by grey, wood, dark or cluttered backgrounds, keeping the original orientation.
+4. Rotated with new background: both changes together, which is closest to a real four-hand photo.
+
+For the landmark pipeline a missed detection counts as an error, so its numbers are end to end.
+
+<<code>>
+from skimage.feature import hog
+
+def thumb64(rgb, size=64):
+    """Grey thumbnail padded to a square (same preprocessing as the cached training thumbnails)."""
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = g.shape; s = max(h, w)
+    pad = np.full((s, s), int(np.median(g)), np.uint8)
+    pad[(s - h) // 2:(s - h) // 2 + h, (s - w) // 2:(s - w) // 2 + w] = g
+    return cv2.resize(pad, (size, size), interpolation=cv2.INTER_AREA)
+
+def hog_vec(t):
+    return hog(t, orientations=9, pixels_per_cell=(8, 8), cells_per_block=(2, 2), feature_vector=True)
+
+thumbs = np.load(DATA_DIR / "cache" / "drgfreeman_train_thumbs.npz", allow_pickle=True)
+T_tr, yT = thumbs["thumbs"], thumbs["labels"]
+H0 = np.array([hog_vec(t) for t in T_tr])
+H4 = np.array([hog_vec(np.rot90(t, q)) for t in T_tr for q in range(4)])
+y4 = np.repeat(yT, 4)
+hog_orig = make_pipeline(StandardScaler(), LogisticRegression(C=0.05, max_iter=3000)).fit(H0, yT)
+hog_rot = make_pipeline(StandardScaler(), LogisticRegression(C=0.05, max_iter=3000)).fit(H4, y4)
+
+single = make_single_landmarker()
+rng = np.random.default_rng(SEED + 5)
+conditions = {"original": [], "rotated": [], "new background": [], "rotated + new background": []}
+for f, y in zip(test_files, test_labels):
+    base = load_rgb(f)
+    alpha = chroma_key_mask(base)[..., None]
+    bg = make_background(["gray", "table", "dark", "clutter"][int(rng.integers(4))], base.shape[1], base.shape[0], rng)
+    swapped = (alpha * despill(base) + (1 - alpha) * bg).astype(np.uint8)
+    q = 1 if rng.random() < 0.5 else 3
+    conditions["original"].append((base, y))
+    conditions["rotated"].append((rotate_rgb(base, q), y))
+    conditions["new background"].append((swapped, y))
+    conditions["rotated + new background"].append((rotate_rgb(swapped, q), y))
+
+rows = []
+for cond, items in conditions.items():
+    imgs = [im for im, _ in items]; ys = np.array([y for _, y in items])
+    Ht = np.array([hog_vec(thumb64(im)) for im in imgs])
+    lm_pred, lm_det = [], 0
+    for im in imgs:
+        res = single.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(im)))
+        if res.hand_world_landmarks:
+            wl = np.array([[p.x, p.y, p.z] for p in res.hand_world_landmarks[0]])
+            lm_pred.append(classifier.classify(wl)[0]); lm_det += 1
+        else:
+            lm_pred.append("miss")
+    for model_name, preds in [("HOG + LR (original orientation)", hog_orig.predict(Ht)),
+                              ("HOG + LR (4 rotations)", hog_rot.predict(Ht)),
+                              ("Landmarks + " + CHOSEN, np.array(lm_pred))]:
+        kk = int((preds == ys).sum()); pp, l, h = wilson_ci(kk, len(ys))
+        rows.append({"condition": cond, "model": model_name, "accuracy": pp, "low": l, "high": h})
+    rows[-1]["landmark detection rate"] = lm_det / len(ys)
+single.close()
+shift = pd.DataFrame(rows)
+table_shift = shift.pivot(index="condition", columns="model", values="accuracy").loc[list(conditions)]
+table_shift["landmark detection rate"] = shift.dropna(subset=["landmark detection rate"]).set_index("condition")["landmark detection rate"]
+display(table_shift.style.format("{:.3f}"))
+
+fig, ax = plt.subplots(figsize=(10, 3.8))
+models_ = shift["model"].unique()
+for k, mname in enumerate(models_):
+    sub = shift[shift["model"] == mname].set_index("condition").loc[list(conditions)]
+    x = np.arange(len(conditions)) + (k - 1) * 0.27
+    bw_bar(ax, x, sub["accuracy"], i=k, width=0.27, label=mname)
+    ax.errorbar(x, sub["accuracy"], yerr=np.clip([sub["accuracy"] - sub["low"], sub["high"] - sub["accuracy"]], 0, None),
+                fmt="none", ecolor="black", capsize=3, lw=1)
+ax.axhline(1 / 3, ls=":", lw=1); ax.text(3.45, 0.35, "chance", fontsize=8)
+ax.set_xticks(range(len(conditions))); ax.set_xticklabels(list(conditions))
+ax.set_ylim(0, 1.08); ax.set_ylabel("accuracy on held-out photos")
+ax.legend(fontsize=8, loc="lower left"); plt.tight_layout(); plt.show()
+
+# Show one example of each condition for the record
+fig, axes = plt.subplots(1, 4, figsize=(12, 2.6))
+for ax, (cond, items) in zip(axes, conditions.items()):
+    ax.imshow(items[7][0]); ax.set_title(cond, fontsize=9); ax.axis("off")
+plt.tight_layout(); plt.show()
+
+<<md>>
+### 4.5 Four-hand scenes: detection, assignment and classification
+
+#### 4.5.1 Detector configurations on identical scenes
+
+Each configuration is run on the same seeded scenes. Hands, layouts and perturbations are identical, so the differences come from the detector alone. Backgrounds are drawn uniformly from five types, hands are tilted up to fifteen degrees, brightness varies by up to twenty percent and mild sensor noise is added.
+
+<<code>>
+N_MAIN = 60 if QUICK_RUN else 240
+MAIN_SEED = SEED + 7
+main_spec = SceneSpec()
+configs = {"single": dict(config="single"), "halves": dict(config="halves"), "quads": dict(config="quads"),
+           "quads + pre-filter (deployed)": None}
+bench = {}
+for name, kw in configs.items():
+    det_cfg = detector if kw is None else HandDetector(**kw)
+    sys_cfg = RPS1System(det_cfg, classifier, seed=SEED)
+    t0 = time.perf_counter()
+    bench[name] = run_benchmark(sys_cfg, hand_pool, main_spec, N_MAIN, MAIN_SEED)
+    if kw is not None:
+        det_cfg.close()
+    print(f"{name:30s} {N_MAIN} scenes in {time.perf_counter() - t0:.1f} s")
+DEPLOYED = "quads + pre-filter (deployed)"
+
+rows = []
+for cfg, (df_, dh_) in bench.items():
+    for metric, (p, lo, hi) in summarise_benchmark(df_, dh_).items():
+        rows.append({"configuration": cfg, "metric": metric, "value": p, "low": lo, "high": hi})
+ablation = pd.DataFrame(rows)
+display(ablation.pivot(index="metric", columns="configuration", values="value")[list(configs)].style.format("{:.3f}"))
+display(ablation[ablation["configuration"].isin(["single", DEPLOYED])].assign(
+    CI=lambda t: [f"[{a:.3f}, {b:.3f}]" for a, b in zip(t["low"], t["high"])])[["configuration", "metric", "value", "CI"]]
+    .style.format({"value": "{:.3f}"}))
+
+# McNemar exact test on scene success, deployed versus each other configuration (paired scenes)
+for other in ["single", "halves", "quads"]:
+    a = bench[DEPLOYED][0]["scene_ok"].values; b = bench[other][0]["scene_ok"].values
+    n01, n10 = int((~a & b).sum()), int((a & ~b).sum())
+    pval = stats.binomtest(n10, n10 + n01, 0.5).pvalue if n10 + n01 else 1.0
+    print(f"deployed vs {other:7s}: scenes fixed = {n10:3d}, scenes broken = {n01:3d}, McNemar exact p = {pval:.2e}")
+print("mean time per scene (ms):", {cfg: round(float(d_[0]['ms'].mean()), 1) for cfg, d_ in bench.items()})
+
+<<md>>
+#### 4.5.2 Where the remaining errors are
+
+<<code>>
+df, dh = bench[DEPLOYED]
+d = dh[dh["detected"]]
+rows = []
+for col, name in [("gt_shape", "true shape"), ("gt_player", "player"), ("background", "background")]:
+    for key, grp in dh.groupby(col):
+        dd = grp[grp["detected"]]
+        r_ = wilson_ci(int(grp["detected"].sum()), len(grp))
+        rows.append({"factor": name, "level": SHAPE_NAMES.get(key, key), "hands": len(grp),
+                     "detection recall": r_[0], "recall 95% CI": f"[{r_[1]:.3f}, {r_[2]:.3f}]",
+                     "shape accuracy (detected)": (dd["pred_shape"] == dd["gt_shape"]).mean() if len(dd) else np.nan})
+display(pd.DataFrame(rows).style.format({"detection recall": "{:.3f}", "shape accuracy (detected)": "{:.3f}"}))
+by_bg = df.groupby("background")["scene_ok"].agg(["sum", "count"])
+by_bg["scene accuracy"] = by_bg["sum"] / by_bg["count"]
+by_bg["95% CI"] = [f"[{wilson_ci(int(s), int(c))[1]:.3f}, {wilson_ci(int(s), int(c))[2]:.3f}]" for s, c in zip(by_bg["sum"], by_bg["count"])]
+by_bg
+
+<<md>>
+#### 4.5.3 Robustness sweeps
+
+Each panel changes one factor while everything else stays at nominal values. Every level uses the same seed, so the same hands appear in the same layout and only the factor changes. Points show scene accuracy and per-hand detection recall with 95 % Wilson intervals. The rotation panel also compares the two player-assignment rules as the hands tilt toward horizontal.
+
+<<code>>
+N_LEVEL = 10 if QUICK_RUN else 30
+SWEEP_SEED = SEED + 11
+nominal = dict(background="mixed", rot_jitter=0.0, brightness=(1.0, 1.0), blur_sigma=0.0, noise_std=2.0, hand_scale=1.0)
+sweeps = {
+    "hand rotation |angle| (deg)": ("rot_fixed", [0, 20, 40, 60, 75, 90]),
+    "brightness factor": ("brightness", [0.25, 0.4, 0.6, 1.0, 1.6, 2.2]),
+    "blur sigma (px)": ("blur_sigma", [0, 2, 4, 6, 8]),
+    "noise std (grey levels)": ("noise_std", [0, 10, 20, 35, 50]),
+    "relative hand size": ("hand_scale", [0.35, 0.5, 0.7, 0.85, 1.0]),
+    "background": ("background", BACKGROUNDS),
+}
+sweep_rows = []
+t0 = time.perf_counter()
+for title, (param, levels) in sweeps.items():
+    for lev in levels:
+        kw = dict(nominal)
+        kw[param] = (lev, lev) if param == "brightness" else lev
+        df_s, dh_s = run_benchmark(system, hand_pool, SceneSpec(**kw), N_LEVEL, SWEEP_SEED)
+        d_s = dh_s[dh_s["detected"]]
+        pos_ok = ((d_s["palm_y_frac"] > 0.5) == (d_s["gt_player"] == "self")).sum()
+        sweep_rows.append({"factor": title, "level": lev,
+                           "scene_k": int(df_s["scene_ok"].sum()), "scene_n": len(df_s),
+                           "det_k": int(dh_s["detected"].sum()), "det_n": len(dh_s),
+                           "assign_orient_k": int((d_s["pred_player"] == d_s["gt_player"]).sum()),
+                           "assign_pos_k": int(pos_ok), "assign_n": len(d_s),
+                           "shape_k": int((d_s["pred_shape"] == d_s["gt_shape"]).sum())})
+print(f"sweeps finished in {time.perf_counter() - t0:.0f} s")
+sweep = pd.DataFrame(sweep_rows)
+
+fig, axes = plt.subplots(2, 3, figsize=(13, 7.2))
+for ax, (title, (param, levels)) in zip(axes.ravel(), sweeps.items()):
+    s = sweep[sweep["factor"] == title]
+    x = np.arange(len(s)) if param == "background" else np.array(levels, dtype=float)
+    series = [("scene accuracy", "scene_k", "scene_n", 0), ("hand detection recall", "det_k", "det_n", 1)]
+    if param == "rot_fixed":
+        series += [("assignment: orientation rule", "assign_orient_k", "assign_n", 2),
+                   ("assignment: position rule", "assign_pos_k", "assign_n", 3)]
+    for label, kc, nc, j in series:
+        ci = np.array([wilson_ci(int(k_), int(n_)) for k_, n_ in zip(s[kc], s[nc])])
+        yerr = np.clip([ci[:, 0] - ci[:, 1], ci[:, 2] - ci[:, 0]], 0, None)
+        ax.errorbar(x + (j - 1.5) * (0.04 if param == "background" else 0.0), ci[:, 0],
+                    yerr=yerr, ls=LINESTYLES[j], marker=MARKERS[j],
+                    ms=5, mfc="white", capsize=2, lw=1.3, label=label)
+    if param == "background":
+        ax.set_xticks(x); ax.set_xticklabels(levels, fontsize=8)
+    ax.set_title(title); ax.set_ylim(-0.03, 1.05)
+axes[0, 0].legend(fontsize=7, loc="lower left")
+axes[0, 1].legend(["scene accuracy", "hand detection recall"], fontsize=7, loc="lower right")
+plt.tight_layout(); plt.show()
+
+<<md>>
+#### 4.5.4 Failure gallery
+
+The panels below re-create some of the scenes that failed in the main benchmark with the deployed detector, so failures can be inspected and not just counted. The title lists the ground truth by slot.
+
+<<code>>
+failed = df[~df["scene_ok"]]["scene_id"].tolist()[:6]
+if failed:
+    cols = 3
+    rows_ = int(np.ceil(len(failed) / cols))
+    fig, axes = plt.subplots(rows_, cols, figsize=(13, 3.4 * rows_))
+    for ax, sid in zip(np.atleast_1d(axes).ravel(), failed):
+        rgb, gts, kind = regenerate_scene(hand_pool, main_spec, MAIN_SEED, sid)
+        scene = system.analyze(rgb)
+        draw_scene(ax, rgb, scene)
+        truth = " ".join(f"{g['player'][0]}{g['side'][0].upper()}:{g['shape']}" for g in gts)
+        r = df[df["scene_id"] == sid].iloc[0]
+        ax.set_title(f"scene {sid} ({kind}) truth {truth}\nfound {r['n_det']} hands, shapes ok {r['shape_ok']}", fontsize=8)
+    for ax in np.atleast_1d(axes).ravel()[len(failed):]:
+        ax.axis("off")
+    plt.tight_layout(); plt.show()
+else:
+    print("No failed scenes in this run.")
+
+<<md>>
+#### 4.5.5 How stable is MediaPipe's handedness label?
+
+A hand's true handedness cannot change when the photo is rotated. We therefore check whether MediaPipe gives the same label to the four rotated views of each training photo, and whether the label mix differs between upright and upside-down hands in the four-hand scenes. The dataset has no handedness ground truth, so this tests stability, not correctness.
+
+<<code>>
+full4 = []
+for i in np.unique(train["idx"]):
+    m = train["idx"] == i
+    if train["detected"][m].all():
+        full4.append(len(set(train["handedness"][m])) == 1)
+k_, n_ = int(np.sum(full4)), len(full4)
+p_, lo_, hi_ = wilson_ci(k_, n_)
+print(f"photos with a detection at all four rotations: {n_}; same label at all four: {k_} = {p_:.3f} (95% CI {lo_:.3f} to {hi_:.3f})")
+hd = dh[dh["detected"]].copy()
+hd["orientation"] = np.where(hd["gt_player"] == "self", "upright (yours)", "upside down (opponent)")
+pd.crosstab(hd["orientation"], hd["handedness"], normalize="index").style.format("{:.3f}")
+
+<<md>>
+### 4.6 The team's own photographs
+
+This section evaluates real Stage-1 photos taken by the team. These photos are the most important test set, because they include real arms, sleeves, shadows, skin tones and camera optics, which the synthetic scenes cannot fully represent. Put the images in `data/real_test/images/` and describe each one in `data/real_test/labels.csv` with the columns below. Shapes use R, P and S, and sides follow image position as in Section 4.2. The condition columns are free text and are used to break down the results.
+
+```
+filename,self_left,self_right,opp_left,opp_right,lighting,background,distance,notes
+img_001.jpg,P,S,P,R,daylight,wood table,arm length,
+```
+
+> TEAM TODO: collect at least forty labelled photos (more is better) across the conditions you can create: two or three lighting levels, two or more backgrounds, different players' hands, and small tilts. Keep these photos separate from anything you use for tuning. Then rerun this section and write two or three sentences on the results in Section 5.3.
+
+<<code>>
+REAL_DIR = DATA_DIR / "real_test"
+REAL_LABELS = REAL_DIR / "labels.csv"
+slots = ["self_left", "self_right", "opp_left", "opp_right"]
+real = pd.read_csv(REAL_LABELS) if REAL_LABELS.exists() else pd.DataFrame()
+real = real.dropna(subset=["filename"]) if len(real) else real
+if len(real) == 0:
+    print("No labelled real photos yet: add images to data/real_test/images/ and rows to data/real_test/labels.csv.")
+else:
+    rows, gallery = [], []
+    for _, r in real.iterrows():
+        rgb = load_rgb(REAL_DIR / "images" / r["filename"])
+        scene = system.analyze(rgb)
+        got = scene.labels_by_slot()
+        players_ok = sum(1 for s in slots if s in got)
+        rows.append({"filename": r["filename"], "n_detected": len(scene.hands),
+                     "slots_found": players_ok,
+                     "shapes_correct": sum(got.get(s) == r[s] for s in slots),
+                     "scene_ok": all(got.get(s) == r[s] for s in slots) and len(scene.hands) == 4,
+                     "warning": scene.message, "ms": sum(scene.timings_ms.values()),
+                     **{c: r[c] for c in real.columns if c not in slots + ["filename"]}})
+        gallery.append((rgb, scene, r))
+    rt = pd.DataFrame(rows)
+    n_img, n_hand = len(rt), 4 * len(rt)
+    summary = {
+        "hand detection recall": wilson_ci(int(np.minimum(rt["n_detected"], 4).sum()), n_hand),
+        "slot assignment (hands placed in the right slot)": wilson_ci(int(rt["slots_found"].sum()), n_hand),
+        "shape accuracy (all hands, misses count as errors)": wilson_ci(int(rt["shapes_correct"].sum()), n_hand),
+        "scene fully correct": wilson_ci(int(rt["scene_ok"].sum()), n_img),
+    }
+    display(pd.DataFrame([{"metric": k, "value": v[0], "95% CI": f"[{v[1]:.3f}, {v[2]:.3f}]"} for k, v in summary.items()]).style.format({"value": "{:.3f}"}))
+    for cond in [c for c in ["lighting", "background", "distance"] if c in rt.columns]:
+        g = rt.groupby(cond)["scene_ok"].agg(["sum", "count"])
+        g["scene accuracy"] = g["sum"] / g["count"]
+        display(g)
+    display(rt)
+    for rgb, scene, r in gallery[:6]:
+        fig, ax = plt.subplots(figsize=(7, 5)); draw_scene(ax, rgb, scene)
+        ax.set_title(f"{r['filename']}  truth: " + " ".join(f"{s}={r[s]}" for s in slots), fontsize=8); plt.show()
+
+<<md>>
+### 4.7 How perception errors change the payoff
+
+Perception errors matter only through their effect on the decision. We model a per-hand classification error rate $\varepsilon$, where a wrong label is equally likely to be either of the other two shapes. We then compute the exact expected payoff of our full equilibrium strategy, acting on the perceived state, against an opponent acting on the true state. Writing $\tilde s$ for the perceived state and $s$ for the true state:
+
+$$
+E[\text{payoff}\mid\varepsilon]=\sum_{s}P(s)\sum_{\tilde s}P(\tilde s\mid s,\varepsilon)\sum_{k\in\{L,R\}}P(\text{keep }k\mid\tilde s)\sum_{c}P_{\text{opp}}(c\mid s)\,u(\text{shape}_k(s),\,c).
+$$
+
+The sum runs over all perceived combinations of the four hands, so the result is exact rather than simulated. We study two opponents: the equilibrium player and the naive uniform player. We also consider a variant where the human confirms their own two shapes, so only the opponent's hands can be misread. The markers show the error rate measured on held-out hands in Section 4.4.
+
+<<code>>
+from functools import lru_cache
+
+@lru_cache(maxsize=None)
+def keep_probs(mine, opp):
+    """Probability of keeping our LEFT / RIGHT hand for a perceived state (cached: only 81 states)."""
+    probs = solve_stage2(mine, opp).row_probs()
+    return (0.5, 0.5) if mine[0] == mine[1] else (probs[mine[0]], probs[mine[1]])
+
+def payoff_under_noise(eps, opp_s1, opp_s2, own_known=False):
+    C = np.full((3, 3), eps / 2); np.fill_diagonal(C, 1 - eps)          # true -> perceived
+    idx = {s: i for i, s in enumerate(SHAPES)}
+    me_s1, me_s2 = NashStage1(), NashPolicy()
+    total = 0.0
+    for a, pa in me_s1.dist().items():
+        if pa == 0: continue
+        for b, pb in opp_s1.dist().items():
+            if pb == 0: continue
+            opp_dist = opp_s2.dist(b, a)                                  # opponent sees the truth
+            own_options = [((a[0], a[1]), 1.0)] if own_known else [((x, y), C[idx[a[0]], idx[x]] * C[idx[a[1]], idx[y]]) for x in SHAPES for y in SHAPES]
+            for (pa0, pa1), p_own in own_options:
+                for x in SHAPES:
+                    for y in SHAPES:
+                        p_opp = C[idx[b[0]], idx[x]] * C[idx[b[1]], idx[y]]
+                        if p_own * p_opp == 0: continue
+                        hp = keep_probs((pa0, pa1), (x, y))
+                        ev = sum(hp[k] * q * rps_payoff(a[k], c) for k in range(2) for c, q in opp_dist.items())
+                        total += pa * pb * p_own * p_opp * ev
+    return total
+
+eps_grid = np.linspace(0, 0.5, 11)
+curves = {}
+for oname, (s1o, s2o) in {"vs equilibrium opponent": (NashStage1(), NashPolicy()),
+                          "vs uniform opponent": (UniformStage1(), UniformPolicy())}.items():
+    for own_known in (False, True):
+        lab = f"{oname}" + (", own hands confirmed" if own_known else "")
+        curves[lab] = [payoff_under_noise(e, s1o, s2o, own_known) for e in eps_grid]
+eps_measured = 1 - (pred == y_test).mean()
+fig, ax = plt.subplots(figsize=(9, 4))
+for k, (lab, ys) in enumerate(curves.items()):
+    ax.plot(eps_grid, ys, ls=LINESTYLES[k], marker=MARKERS[k], ms=5, mfc="white", lw=1.5, label=lab)
+ax.axvline(eps_measured, lw=1, ls=":"); ax.text(eps_measured + 0.006, -0.12, "measured\nerror rate", fontsize=8)
+ax.axhline(0, lw=0.8)
+ax.set_xlabel("per-hand classification error rate"); ax.set_ylabel("expected payoff per round")
+ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+tab = pd.DataFrame(curves, index=pd.Index(eps_grid.round(2), name="error rate"))
+display(tab.style.format("{:+.4f}"))
+print(f"measured per-hand error rate on detected held-out hands: {eps_measured:.4f}")
+
+<<md>>
+### 4.8 Latency
+
+The decision must be ready before the players call "minus one", which in practice is about a second after the reveal. The table gives the per-stage time on the five demonstration images, repeated ten times, and the distribution of total time over the benchmark scenes.
+
+<<code>>
+stage_rows = []
+for _, r in expected.iterrows():
+    rgb = load_rgb(SAMPLE_DIR / r["image"])
+    for rep in range(3 if QUICK_RUN else 10):
+        sc = demo_system.analyze(rgb); demo_system.recommend(sc)
+        stage_rows.append(sc.timings_ms)
+lat = pd.DataFrame(stage_rows)
+lat["total"] = lat.sum(axis=1)
+display(lat.describe(percentiles=[0.5, 0.95]).T[["mean", "50%", "95%", "max"]].style.format("{:.2f}"))
+
+fig, ax = plt.subplots(figsize=(8, 3.3))
+for k, (cfg, (dfc, _)) in enumerate(bench.items()):
+    ax.hist(dfc["ms"], bins=30, histtype="step", lw=1.6, ls=LINESTYLES[k % 4], label=f"{cfg} (median {dfc['ms'].median():.0f} ms)")
+ax.set_xlabel("time per Stage-1 photo, detection to recommendation (ms)"); ax.set_ylabel("scenes")
+ax.legend(fontsize=8); plt.tight_layout(); plt.show()
+
+<<md>>
+### 4.9 Live play with a webcam
+
+This cell runs one full round with the webcam (the browser camera in Colab). It is skipped unless `USE_WEBCAM = True`. It captures the Stage-1 photo, computes the recommendation and shows it, privately if `PRIVATE_MODE` is set. It then waits for the operator, captures the Stage-2 photo and announces the winner. On some systems the camera index is 1 rather than 0.
+
+<<code>>
+def live_round(camera_index=0, private=PRIVATE_MODE):
+    in_colab = "google.colab" in sys.modules
+    ask = print if in_colab else input          # in Colab the Capture button does the waiting
+    with (ColabCamera() if in_colab else WebcamCapture(camera_index)) as cam:
+        ask("Stage 1: show four hands, then press Enter to capture... ")
+        rgb1 = cam.capture()
+        scene = system.analyze(rgb1); rec = system.recommend(scene)
+        show_recommendation(rgb1, scene, rec, hide_choice=private); plt.show()
+        if rec is not None and private:
+            input("Both players ready? Press Enter to reveal your recommendation... ")
+            print(rec.describe())
+        ask("Stage 2: after 'minus one', press Enter to capture the two remaining hands... ")
+        rgb2 = cam.capture()
+        out = system.judge(rgb2)
+        print(out.get("verdict", out.get("message")))
+        cam.save(rgb1, OUTPUT_DIR / f"live_stage1_{int(time.time())}.jpg")
+        cam.save(rgb2, OUTPUT_DIR / f"live_stage2_{int(time.time())}.jpg")
+        return scene, rec, out
+
+if USE_WEBCAM:
+    live_round()
+else:
+    print("Webcam demo skipped (set USE_WEBCAM = True to run it).")

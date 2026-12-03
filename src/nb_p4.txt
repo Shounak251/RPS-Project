@@ -1,0 +1,191 @@
+<<md>>
+## 5. Discussion
+
+### 5.1 Why we chose this approach
+
+The design follows from one observation. Rock, Paper and Scissors are defined by finger geometry, and the hard part of the problem is finding the hands, not naming them. We therefore split perception into a pretrained, general-purpose hand landmark model and a very small classifier on geometric features. The evidence supports that split in three ways.
+
+First, once a hand is detected, classification is essentially solved. All five learned classifiers sit within each other's confidence intervals on held-out hands, at every rotation (Sections 4.4.2 and 4.4.3). Even the one-parameter rule reaches high accuracy. The representation does the work, so the choice of classifier hardly matters. The one-standard-error rule picked a calibrated RBF support vector machine. Logistic regression would have served equally well.
+
+Second, the pixel baseline shows what goes wrong without that representation. A HOG model trained on the dataset's single orientation drops to chance when hands are turned to the in-game orientations. Training it on all four rotations restores orientation robustness. Both HOG models still lose between a quarter and a third of their accuracy when the green background is replaced, because they learned the background along with the hand. The landmark pipeline keeps its accuracy under rotation, and under a new background it loses less than either pixel model (Section 4.4.4). Its remaining loss comes from missed detections, not misclassifications. These are the numbers from the reference run:
+
+```
+accuracy on held-out photos     original  rotated  new background  rotated + new background
+HOG + LR (original orientation)   0.939    0.311       0.685               0.306
+HOG + LR (4 rotations)            0.897    0.909       0.629               0.636
+Landmarks + chosen classifier     0.944    0.944       0.829               0.820
+```
+
+Third, the game layer is exact. The state space is small, so we can solve every subgame in closed form and by linear programming and check that the two agree. Exploitability is zero up to floating-point rounding, and simulation matches enumeration (Section 4.3). Using the LP solver in the deployed code costs a few milliseconds. It keeps the engine general, so a variant with more shapes or different payoffs would need no new derivation.
+
+### 5.2 What was needed to make it work
+
+The project did not work on the first attempt, and most of what we learned came from fixing the gaps. In the order we met them:
+
+1. The legacy MediaPipe API had disappeared. Recent MediaPipe releases for Python 3.12 and 3.13 no longer ship the old `solutions.hands` module with its built-in model files. We moved to the Tasks API, which needs a separate model bundle. The notebook now downloads the official bundle when it is missing and verifies its SHA-256 hash. We tested the code with MediaPipe 0.10.32 and 1.2.3.
+2. Classifier accuracy looked solved, but the system was not. Cross-validated accuracy on single hands reached the high nineties almost at once. The first four-hand scenes then showed that plain MediaPipe found only about half of the hands, and fewer than one scene in ten was fully correct. Fists were missed most often. This was the turning point of the project. It taught us to evaluate the whole pipeline rather than its most visible part.
+3. Tiled, rotation-aware detection closed most of the gap. Showing the detector each half and each quadrant of the image, with the opponent's half rotated so their hands appear upright, raised hand recall and full-scene accuracy dramatically on identical scenes. McNemar's test confirms the effect (Section 4.5.1). The price is roughly a fivefold increase in detection time, which still fits the time budget easily.
+4. Merging tiles created duplicates. A tile boundary that cuts a hand can yield a partial second detection. Intersection over union alone missed these, because a small box inside a large one has a low IoU. Adding a containment test fixed it. We found this problem by looking at failed scenes rather than at averages.
+5. One rule broke with three hands. Our first player-assignment code always split hands two-and-two by rank. When only three hands were found, it then mislabelled a correct hand. Using the sign of upness, and forcing a two-and-two split only when exactly four hands are present, fixed it.
+6. Noise turned out to matter more than blur. Development sweeps showed that mild Gaussian pixel noise hurt detection far more than blur, darkness or clutter. A small Gaussian pre-filter restored most of the lost accuracy. The idea came from those development runs, and we then chose the filter width on separate validation scenes before fixing it (Section 3.10). On the main benchmark, which has little noise, the filter neither helps nor hurts significantly (McNemar test in Section 4.5.1). Its value shows only when noise is present.
+7. Testing needed care, too. Rotations of one photo must stay in the same cross-validation fold, or the scores leak. The robustness sweeps must consume random numbers identically at every level, or the comparison stops being paired. We fixed one such leak during development, at the zero-noise level.
+
+### 5.3 Results, failure modes and limitations
+
+Strategy. The strategy layer behaves exactly as the theory predicts. LP and closed form agree on all thirty-six subgames. Sampled recommendations match the target probabilities, and the chi-square tests show no evidence of a mismatch. The equilibrium against itself yields the predicted win, tie and loss frequencies. In the payoff tables, nineteen of twenty exact values fall inside the simulated 95 % intervals. One miss in twenty is what 95 % coverage predicts. It is not an error, and it is a useful reminder of what a confidence interval promises. The adaptive-opponent experiment shows the central trade-off. The equilibrium cannot be exploited by a learner, while the "safe" pure strategy loses one third of a point per round to one. Against a predictable opponent, the learner gains what the equilibrium leaves on the table.
+
+Perception. Detection is the weak link at every level. On isolated held-out hands, the miss rate is highest for Scissors and Rock and lowest for Paper. A plausible explanation is that the palm detector relies on palm appearance, which an open hand shows clearly and a fist or a two-finger shape seen from above shows less well. Among detected hands, the few classification errors confuse Rock and Scissors. A fist with a partly raised index finger is ambiguous even to a human. In four-hand scenes, the deployed detector's remaining failures are mainly hands partly outside the frame and hands on wood-grain or cluttered backgrounds. The wood texture is the hardest background, probably because its colour is close to skin tones, which lowers the contrast at the hand outline. The sweeps set the operating envelope. Accuracy is stable for tilts up to about seventy-five degrees, for moderate blur and for hands down to about half of nominal size. Darker images cost a little accuracy, while overexposure costs much more. With the pre-filter, noise now degrades accuracy gradually instead of abruptly. The system fails when hands are close to horizontal, because the orientation rule then becomes a coin flip. The position rule stays correct there, which is why the system warns when the two rules disagree. MediaPipe's handedness label was stable across rotations, but it is not validated for correctness on our data.
+
+Effect on decisions. At the error rate measured on held-out hands, perception errors cost a negligible amount of expected payoff (Section 4.7). The analysis also shows how the cost grows: roughly linearly with the per-hand error rate. Letting the player confirm their own two shapes removes about half to two thirds of the loss, depending on the opponent, because a misread own hand sends the recommendation to the wrong physical hand. A missed detection is handled differently. The system then reports the problem and gives no recommendation, so the human falls back on their own judgement.
+
+Latency. The whole pipeline needs roughly a fifth of a second per photo on a laptop-class CPU. Detection dominates. Classification and solving add only milliseconds. That is comfortably inside the roughly one-second window between the reveal and the call of "minus one".
+
+> TEAM TODO: after running Section 4.6 on your own photos, add two or three sentences here. Compare the real-photo scene accuracy with the synthetic benchmark, name the conditions that failed most (for example dim light or busy backgrounds), and explain why based on the failure modes above.
+
+Threats to validity.
+
+1. All test hands come from one dataset: a small number of adults, one camera, one lighting rig and similar skin tones. The training and test photos may share people, and the dataset may contain near-duplicate frames. Both make the held-out numbers optimistic.
+2. The synthetic scenes paste cut-out hands onto backgrounds. They lack real shadows, the lighting does not match, the cut-outs leave thin outlines, and the arms end where the source photos ended. They measure robustness to controlled changes, not real-world accuracy. Section 4.6 exists for that reason.
+3. Cross-validated accuracies are so close to one that differences between models are within noise. Model rankings from this data should not be over-interpreted.
+4. The opponent models in the simulations are stylised. Real people adapt, bluff and get tired, which no stationary policy captures.
+
+### 5.4 Societal and economic implications
+
+Our system is small, but it is built from the same parts as many deployed systems: camera-based perception of people, automated decision support and a human who acts on the advice. The implications below are specific to this kind of system. Where we can quantify an effect we do, together with how uncertain the estimate is.
+
+Human trust and automation bias. People tend to over-rely on automated advice, especially when it is usually right [23]. Our recommendation is only as good as the perceived state, and Section 4.7 shows that misperception lowers the payoff without any visible sign. The display therefore shows the perceived shapes, the probabilities and explicit warnings, and the human stays in charge. The same design question arises wherever camera-based decision support is deployed. How much a person should trust the system ought to depend on measured error rates in their conditions, not on the lab rates we report. Our data cannot predict how real users will calibrate their trust, which is a social uncertainty as much as a technical one.
+
+Fair play and misuse. In the course competition, assistance is the point of the exercise. In most real games, an undisclosed assistant is cheating. The same pipeline could also read an opponent's hands covertly. Any deployment should make the assistant visible to all players, and in our design the recommendation is private only until both players commit.
+
+Privacy. The system photographs people. Hands can carry identifying features such as rings, tattoos and scars, and a careless camera angle also captures faces and surroundings. All processing runs locally on the laptop. Nothing is sent to a server, and images are saved only when the live demo is used, into `outputs/`. Test photos of people's hands should be collected only with the consent of the people pictured, cropped to the table, and deleted when the course ends.
+
+Fairness and accessibility. MediaPipe's model card reports evaluation across geographic regions, skin tones and genders [4, 29]. Our classifier, thresholds and tests, however, rest on a narrow population. Its accuracy for children's hands, for very dark or very light skin under poor light, or for people with atypical hand anatomy or limited finger mobility is unknown. Some people cannot form the three shapes at all. Our error rates are not an estimate for the general population, and the uncertainty about other groups is large and unquantified. A deployment would need testing with a diverse group first.
+
+Energy and cost. The system needs no GPU and no paid service, which keeps the cost of using it close to zero. The cell below estimates the energy and electricity cost per recommendation and for a class tournament. It propagates the uncertainty in each assumption by Monte Carlo sampling. The measured latency comes from Section 4.8, and the other inputs are stated assumption ranges, not measurements.
+
+<<code>>
+# Energy and cost per recommendation, with uncertainty propagated by Monte Carlo sampling.
+rng_e = np.random.default_rng(SEED)
+M = 100_000
+lat_s = lat["total"].median() / 1000.0                       # measured median latency (s) from Section 4.8
+assumptions = {
+    "latency on a student laptop (s)": rng_e.uniform(0.5 * lat_s, 3.0 * lat_s, M),   # older/faster CPUs
+    "CPU package power while busy (W)": rng_e.uniform(10, 45, M),
+    "electricity price (CAD per kWh)": rng_e.uniform(0.08, 0.20, M),
+    "grid carbon intensity (g CO2e per kWh)": rng_e.uniform(20, 120, M),
+}
+energy_J = assumptions["latency on a student laptop (s)"] * assumptions["CPU package power while busy (W)"]
+decisions = 30 * 100                                                     # e.g. 30 teams x 100 rounds
+kwh_tournament = energy_J * decisions / 3.6e6
+out = {
+    "energy per recommendation (J)": energy_J,
+    "tournament compute energy (Wh)": kwh_tournament * 1000,
+    "tournament electricity cost (CAD cents)": kwh_tournament * assumptions["electricity price (CAD per kWh)"] * 100,
+    "tournament emissions (g CO2e)": kwh_tournament * assumptions["grid carbon intensity (g CO2e per kWh)"],
+}
+pd.DataFrame({k: np.percentile(v, [5, 50, 95]) for k, v in out.items()}, index=["5th pct", "median", "95th pct"]).T.style.format("{:.4g}")
+
+<<md>>
+Even at the pessimistic end, the compute energy of a whole tournament is tiny compared with simply keeping the laptops and screens switched on for the session. The economic barrier is the hardware the students already own. The uncertainty in these estimates spans roughly an order of magnitude, mostly because CPU speed and power draw vary between laptops. It does not change the conclusion.
+
+Wider uses of the same ideas. The two halves of this project transfer to settings with larger stakes. Touchless hand interfaces are useful wherever touching a screen is undesirable, for example in sterile clinical environments or for public kiosks. Hand-pose tracking also supports remote monitoring of hand-rehabilitation exercises. Mixed strategies have a direct societal use in security, where randomised patrol and inspection schedules were deployed at Los Angeles International Airport so that adversaries cannot predict them [21, 22]. The property we verified in Section 4.3, that an equilibrium strategy cannot be exploited even by an opponent who knows it, is exactly what makes such schedules safe to publish. How widely such systems are adopted depends on regulation, public trust and the cost of errors in each setting. Those factors are uncertain and lie outside what our data can predict.
+
+### 5.5 Recommendations and future work
+
+1. Collect a larger real test set with many participants, cameras and rooms, and report accuracy by condition and by group (Section 4.6 already supports condition columns).
+2. Improve detection, the bottleneck. Options include fine-tuning a palm or hand detector on real four-hand photos, using MediaPipe's video mode with tracking and voting across several frames, and triggering capture automatically when the hands stop moving.
+3. Add a one-key confirmation of the player's own two shapes. Section 4.7 shows this removes a large share of the payoff lost to misreads.
+4. Explore safe exploitation. Mix the equilibrium with a best response to a learned opponent model, and bound the worst-case loss, so the assistant can profit from human patterns [12] without becoming exploitable.
+5. Collect handedness ground truth to validate or retire MediaPipe's label, and calibrate the reject threshold on real photos with a risk-coverage analysis.
+
+<<md>>
+## 6. Conclusion
+
+We built and evaluated a complete AI assistant for Rock-Paper-Scissors-Minus-One that senses, decides and advises in well under a second on a laptop.
+
+On the theory side, we learned to treat a two-stage game by backward induction, to compute equilibria both in closed form and by linear programming, and to read what an equilibrium does and does not promise. The full solution is compact. Never show identical shapes. Show each mixed pair with probability one third. When the pairs differ, keep the shared shape two times out of three. The player whose unshared shape beats the shared shape holds an edge of one third per round. Seeing in simulation that an equilibrium strategy neither exploits nor can be exploited made the minimax theorem concrete for us.
+
+On the engineering side, the main lesson is that the most visible part of a system is not necessarily the weakest. Classifying hand shapes was easy once we chose invariant features. Finding four hands in a real photo was hard, and only whole-pipeline testing revealed it. Tiled, rotation-aware detection and a simple noise filter turned a system that rarely read a scene correctly into one that usually does. We also learned to evaluate with paired designs and confidence intervals, to test the decision layer separately from perception, and to keep the test data out of every tuning decision.
+
+Beyond the technical work, we practised planning a multi-part project against a deadline, dividing it into parts that could be tested independently, and documenting failures as carefully as successes.
+
+> TEAM TODO: add a short paragraph in your own words on your team's journey. What surprised you, which parts were hardest and how you overcame them, and what each of you would do differently. The rubric explicitly asks for this self-reflection.
+
+<<md>>
+## 7. Team contributions
+
+> TEAM TODO: replace this table with what each member actually did. Every member should understand the whole system and be able to explain how their part fits in.
+
+| Member | Main responsibilities | Shared tasks |
+|---|---|---|
+| `[Name 1]` | game theory derivations (Section 2), strategy engine and simulations (Section 4.3) | photo collection and labelling, report review |
+| `[Name 2]` | hand detection and tiled detector, player assignment (Sections 3.4, 3.5) | photo collection, testing |
+| `[Name 3]` | features and classifier, training data and model selection (Section 3.6, 4.4) | report review |
+| `[Name 4]` | evaluation design, synthetic benchmark and robustness sweeps (Sections 3.9, 4.5, 4.7) | testing, figures |
+| `[Name 5]` | integration, display and webcam demo, societal impact analysis (Sections 3.7, 4.9, 5.4) | live demo, report editing |
+
+Use of AI tools: `[describe any use of generative AI tools in this project, as required by the course and university policy]`
+
+<<md>>
+## 8. Bibliography
+
+1. F. Zhang, V. Bazarevsky, A. Vakunov, A. Tkachenka, G. Sung, C.-L. Chang and M. Grundmann, "MediaPipe Hands: On-device real-time hand tracking," arXiv:2006.10214, 2020. https://arxiv.org/abs/2006.10214
+2. C. Lugaresi et al., "MediaPipe: A framework for building perception pipelines," arXiv:1906.08172, 2019. https://arxiv.org/abs/1906.08172
+3. V. Bazarevsky, Y. Kartynnik, A. Vakunov, K. Raveendran and M. Grundmann, "BlazeFace: Sub-millisecond neural face detection on mobile GPUs," arXiv:1907.05047, 2019.
+4. Google, "Model card: Hand tracking (Lite/Full) with fairness," October 2021. https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Hand%20Tracking%20(Lite_Full)%20with%20Fairness%20Oct%202021.pdf
+5. Google AI Edge, "Hand landmarks detection guide" and "Hand landmarks detection guide for Python." https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker . Model bundle (float16, version 1): https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+6. J. de la Bruère-Terreault, "Rock-Paper-Scissors images," Kaggle, 2018, licence CC BY-SA 4.0. https://www.kaggle.com/datasets/drgfreeman/rockpaperscissors . Project repository: https://github.com/DrGFreeman/rps-cv
+7. L. Moroney, "Rock, paper, scissors dataset," 2019 (CGI hands). Kaggle mirror: https://www.kaggle.com/datasets/sanikamal/rock-paper-scissors-dataset
+8. N. Dalal and B. Triggs, "Histograms of oriented gradients for human detection," in Proc. IEEE CVPR, 2005, pp. 886-893.
+9. M. J. Osborne, An Introduction to Game Theory. Oxford University Press, 2004.
+10. J. von Neumann, "Zur Theorie der Gesellschaftsspiele," Mathematische Annalen, vol. 100, pp. 295-320, 1928.
+11. J. F. Nash, "Equilibrium points in n-person games," Proc. National Academy of Sciences, vol. 36, no. 1, pp. 48-49, 1950.
+12. Z. Wang, B. Xu and H.-J. Zhou, "Social cycling and conditional responses in the Rock-Paper-Scissors game," Scientific Reports, vol. 4, art. 5830, 2014.
+13. G. W. Brown, "Iterative solution of games by fictitious play," in Activity Analysis of Production and Allocation, T. C. Koopmans, Ed. Wiley, 1951, pp. 374-376.
+14. E. B. Wilson, "Probable inference, the law of succession, and statistical inference," J. American Statistical Association, vol. 22, no. 158, pp. 209-212, 1927.
+15. P. Virtanen et al., "SciPy 1.0: Fundamental algorithms for scientific computing in Python," Nature Methods, vol. 17, pp. 261-272, 2020.
+16. Q. Huangfu and J. A. J. Hall, "Parallelizing the dual revised simplex method," Mathematical Programming Computation, vol. 10, pp. 119-142, 2018.
+17. F. Pedregosa et al., "Scikit-learn: Machine learning in Python," J. Machine Learning Research, vol. 12, pp. 2825-2830, 2011.
+18. C. R. Harris et al., "Array programming with NumPy," Nature, vol. 585, pp. 357-362, 2020.
+19. J. D. Hunter, "Matplotlib: A 2D graphics environment," Computing in Science and Engineering, vol. 9, no. 3, pp. 90-95, 2007.
+20. G. Bradski, "The OpenCV library," Dr. Dobb's Journal of Software Tools, 2000.
+21. J. Pita, M. Jain, J. Marecki, F. Ordóñez, C. Portway, M. Tambe, C. Western, P. Paruchuri and S. Kraus, "Deployed ARMOR protection: The application of a game theoretic model for security at the Los Angeles International Airport," in Proc. AAMAS (Industry Track), 2008, pp. 125-132.
+22. M. Tambe, Security and Game Theory: Algorithms, Deployed Systems, Lessons Learned. Cambridge University Press, 2011.
+23. R. Parasuraman and D. H. Manzey, "Complacency and bias in human use of automation: An attentional integration," Human Factors, vol. 52, no. 3, pp. 381-410, 2010.
+24. Den of Geek, "Squid Game Season 2: All the new and returning games." https://www.denofgeek.com/tv/squid-game-season-2-new-and-returning-games/ (series released on Netflix on 26 December 2024).
+25. J. Redmon, S. Divvala, R. Girshick and A. Farhadi, "You only look once: Unified, real-time object detection," in Proc. IEEE CVPR, 2016, pp. 779-788.
+26. N. Ravi et al., "SAM 2: Segment anything in images and videos," arXiv:2408.00714, 2024. https://github.com/facebookresearch/sam2
+27. Q. McNemar, "Note on the sampling error of the difference between correlated proportions or percentages," Psychometrika, vol. 12, no. 2, pp. 153-157, 1947.
+28. T. Hastie, R. Tibshirani and J. Friedman, The Elements of Statistical Learning, 2nd ed. Springer, 2009 (Section 7.10, the one-standard-error rule).
+29. M. Mitchell et al., "Model cards for model reporting," in Proc. ACM FAT*, 2019, pp. 220-229.
+30. E. Chen, "Introduction to game theory," AISE 3350A Week 2 Lecture 1, Western University, 15 September 2026.
+31. E. Chen, "AISE 3350A FW26 project description," Western University, 4 October 2026.
+
+<<md>>
+## 9. Appendix: reproducibility
+
+| Item | Value |
+|---|---|
+| Software versions | printed by `environment_report()` at the top of the notebook |
+| Global seed | `SEED = 3350`; every experiment derives its seed from it (validation scenes use `SEED + 999`) |
+| Train/test split | `data/drgfreeman_split.csv` (stratified, seed 3350) |
+| Hand model | `models/hand_landmarker.task`, SHA-256 checked on start-up |
+| Randomised recommendations | `system` draws fresh randomness for real play; the demonstration in Section 4.2 uses a seeded system so the report is reproducible |
+| Fresh-session check | the notebook was executed top to bottom in a new kernel before submission |
+| Runtime | a full run takes roughly ten to fifteen minutes on a laptop CPU; `QUICK_RUN = True` takes a few minutes |
+
+Files submitted with this notebook:
+
+| Path | Purpose |
+|---|---|
+| `RPS1_Project_Report.ipynb` | this report with all code |
+| `requirements.txt` | Python dependencies |
+| `models/hand_landmarker.task` | MediaPipe model bundle (Apache 2.0, Google) |
+| `sample_images/sample_1.jpg` to `sample_5.jpg`, `expected_labels.csv` | demonstration images and their expected labels |
+| `data/` | held-out test hands, cached training landmarks and thumbnails, split file, real-photo test set |
+| `tools/capture_images.py` | optional webcam helper for collecting labelled test photos |
+
+<<code>>
+# Release the MediaPipe resources held by the detector.
+detector.close()
+print("Done.")

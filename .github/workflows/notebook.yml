@@ -1,0 +1,46 @@
+name: Run notebook
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  run-notebook:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libgles2
+          pip install -r requirements.txt nbconvert ipykernel
+
+      - name: Execute notebook (QUICK_RUN)
+        run: |
+          python - <<'PY'
+          import json
+          nb = json.load(open("RPS1_Project_Report.ipynb"))
+          for c in nb["cells"]:
+              if c["cell_type"] == "code":
+                  src = "".join(c["source"])
+                  if "QUICK_RUN = False" in src:
+                      c["source"] = src.replace("QUICK_RUN = False", "QUICK_RUN = True", 1)
+                      break
+          json.dump(nb, open("ci_run.ipynb", "w"))
+          PY
+          jupyter nbconvert --to notebook --execute ci_run.ipynb \
+            --ExecutePreprocessor.timeout=1800 --output ci_run_executed.ipynb
+
+      - name: Upload executed notebook
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: executed-notebook
+          path: ci_run_executed.ipynb

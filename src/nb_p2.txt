@@ -1,0 +1,368 @@
+<<md>>
+## 3. Methods and implementation
+
+Each subsection below describes one component and is followed by the code that implements it. The code is written as a small set of classes so that every part can be tested on its own. The game engine is tested without any images, and the perception stack is tested without the game engine.
+
+### 3.1 System architecture
+
+The system is a pipeline with one feedback path through the human player. Sensing and perception turn a photo into a symbolic game state, which lists the shape of our left hand, our right hand and the opponent's two hands. The decision layer turns the state into a probability for each of our hands and a sampled recommendation. The human closes the loop by withdrawing the other hand. A second, shorter pipeline judges the Stage-2 photo.
+
+<<code>>
+def box(ax, xy, w, h, text, lw=1.6, style="round,pad=0.02"):
+    from matplotlib.patches import FancyBboxPatch
+    ax.add_patch(FancyBboxPatch(xy, w, h, boxstyle=style, fc="white", ec="black", lw=lw))
+    ax.text(xy[0] + w / 2, xy[1] + h / 2, text, ha="center", va="center", fontsize=8.5)
+
+def arrow(ax, p0, p1, text=None, rad=0.0):
+    ax.annotate("", p1, p0, arrowprops=dict(arrowstyle="-|>", lw=1.4, mutation_scale=14,
+                                              connectionstyle=f"arc3,rad={rad}"))
+    if text:
+        ax.text((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2 + 0.03, text, ha="center", fontsize=7.5)
+
+fig, ax = plt.subplots(figsize=(13, 5.0))
+ax.set_xlim(0, 13); ax.set_ylim(0, 5); ax.axis("off")
+row = 3.2; w, h = 1.75, 1.0
+stages = [("Camera\n(webcam or file)", "SENSE"),
+          ("Hand detection\nMediaPipe, tiled\n+ rotation passes", "PERCEIVE"),
+          ("Player assignment\nfinger direction\n(up = you)", "PERCEIVE"),
+          ("Shape classifier\n3D joint angles\n+ trained model", "PERCEIVE"),
+          ("Game solver\nLP + closed form\n(zero-sum)", "DECIDE"),
+          ("Sampler + display\nprobabilities and\nhand to keep", "DECIDE")]
+xs = [0.2 + k * 2.12 for k in range(len(stages))]
+for x, (t, tag) in zip(xs, stages):
+    box(ax, (x, row), w, h, t)
+    ax.text(x + w / 2, row + h + 0.18, tag, ha="center", fontsize=8, style="italic")
+for k in range(len(xs) - 1):
+    arrow(ax, (xs[k] + w, row + h / 2), (xs[k + 1], row + h / 2))
+ax.text(xs[1] + w + 0.18, row - 0.45, "21 x 3D\nlandmarks", fontsize=7.5, ha="center")
+ax.text(xs[3] + w + 0.18, row - 0.45, "state:\n(L, R | oL, oR)", fontsize=7.5, ha="center")
+box(ax, (xs[5], 0.6), w, h, "Human player\n(actuator)\nwithdraws a hand", lw=2.2)
+arrow(ax, (xs[5] + w / 2, row), (xs[5] + w / 2, 0.6 + h), "private screen")
+box(ax, (xs[2] + 0.6, 0.6), 2.9, h, "Physical table:\nfour hands (Stage 1) or\ntwo hands (Stage 2)")
+arrow(ax, (xs[5], 0.6 + h / 2), (xs[2] + 3.5, 0.6 + h / 2))
+arrow(ax, (xs[2] + 0.6, 0.6 + h / 2), (xs[0] + w / 2, row), rad=-0.25)
+box(ax, (xs[0], 0.6), 1.9, h, "Stage-2 judge\n(2 hands -> winner)", style="round4,pad=0.02")
+arrow(ax, (xs[0] + 0.35, row), (xs[0] + 0.35, 0.6 + h))
+ax.text(xs[0] + 0.42, 2.45, "Stage-2\nphoto", fontsize=7.5)
+plt.show()
+
+<<md>>
+### 3.2 Capture setup and assumptions
+
+The rule "upright hands are ours, upside-down hands are the opponent's" depends on camera geometry, so we fix the geometry and state it.
+
+1. The two players sit facing each other across a table. Each extends both hands toward the middle with the fingers pointing at the other player.
+2. The camera is held or mounted above our side of the table and looks down and forward. The top of the image points toward the opponent. A phone on a small stand, or a webcam clamped to a shelf, both work.
+3. The image is not mirrored. Many laptop webcam apps mirror the preview. If the saved image is mirrored, set `CAMERA_MIRRORED = True`.
+4. All four hands are fully in view, do not overlap, and are roughly in a two-by-two arrangement: the opponent's hands in the upper part of the image and ours in the lower part.
+
+Under these conditions our fingers point toward the top of the image and the opponent's fingers point toward the bottom. Our left hand also appears on the left of the image. The opponent faces the camera, so their right hand appears on our left. The sketch below shows the arrangement.
+
+<<code>>
+fig, ax = plt.subplots(figsize=(9.5, 5.4))
+ax.set_xlim(0, 10); ax.set_ylim(-0.3, 6.3); ax.axis("off")
+from matplotlib.patches import FancyBboxPatch
+
+def sketch_hand(ax, x, y, up=True, shape="P", thumb_left=False):
+    """Simple hand glyph: forearm, palm and fingers pointing up (own) or down (opponent)."""
+    s = 1 if up else -1
+    ax.plot([x, x], [y - s * 0.45, y - s * 1.35], color="black", lw=9, solid_capstyle="butt")   # forearm
+    ax.plot([x, x], [y - s * 0.45, y - s * 1.35], color="white", lw=6, solid_capstyle="butt")
+    ax.add_patch(FancyBboxPatch((x - 0.32, y - 0.38), 0.64, 0.76, boxstyle="round,pad=0.05", fc="white", ec="black", lw=1.6))
+    ext = {"P": [1, 1, 1, 1], "S": [1, 1, 0, 0], "R": [0, 0, 0, 0]}[shape]
+    for k, dx in enumerate((-0.24, -0.08, 0.08, 0.24)):
+        L = 0.75 if ext[k] else 0.12
+        ax.plot([x + dx, x + dx * (1.25 if ext[k] else 1)], [y + s * 0.42, y + s * (0.42 + L)], color="black", lw=2.2,
+                solid_capstyle="round")
+    side = -1 if thumb_left else 1
+    ax.plot([x + side * 0.3, x + side * 0.55], [y - s * 0.05, y + s * 0.3], color="black", lw=2.2,
+            solid_capstyle="round")                                                             # thumb
+
+ax.add_patch(plt.Rectangle((1.9, 0.5), 5.9, 5.2, fc="white", ec="black", lw=2.2))
+ax.text(4.85, 6.05, "OPPONENT (sits here, facing you)", ha="center", fontsize=10)
+ax.text(4.85, -0.2, "YOU (sit here)", ha="center", fontsize=10)
+for x, shape_top, shape_bot in ((3.6, "R", "P"), (6.1, "S", "S")):
+    inner = x < 4.85                      # thumbs point toward the middle of the table
+    sketch_hand(ax, x, 4.5, up=False, shape=shape_top, thumb_left=not inner)
+    sketch_hand(ax, x, 1.75, up=True, shape=shape_bot, thumb_left=not inner)
+ax.text(2.45, 4.5, "their\nRIGHT", ha="center", va="center", fontsize=8)
+ax.text(7.25, 4.5, "their\nLEFT", ha="center", va="center", fontsize=8)
+ax.text(2.45, 1.75, "your\nLEFT", ha="center", va="center", fontsize=8)
+ax.text(7.25, 1.75, "your\nRIGHT", ha="center", va="center", fontsize=8)
+ax.text(2.0, 5.5, "image frame (not mirrored)", ha="left", fontsize=8, style="italic")
+ax.add_patch(plt.Rectangle((8.45, 0.55), 0.95, 0.6, fc="white", ec="black", lw=1.8))
+ax.add_patch(plt.Circle((8.92, 1.15), 0.17, fc="black"))
+ax.text(8.92, 0.05, "camera above your side,\nlooking down and forward", ha="center", fontsize=8)
+ax.annotate("", (8.4, 5.4), (8.4, 1.6), arrowprops=dict(arrowstyle="-|>", lw=1.6))
+ax.text(8.6, 3.4, "image 'up'\n= toward\nopponent", fontsize=8)
+plt.show()
+
+<<md>>
+### 3.3 Strategy engine
+
+The strategy engine follows Section 2 directly. `stage2_matrix` builds our payoff matrix from the two displays. Identical displays collapse to one row or one column, so the same code covers every input. `solve_zero_sum_lp` implements the primal and dual programs of Section 2.4. `solve_2x2_closed_form` implements the saddle-point test and the formulas of Section 2.3 as an independent check. `exploitability` measures how much either player could gain by deviating from the computed strategies. It is zero at an equilibrium. `stage1_matrix` and `iterated_dominance` carry out the backward induction of Section 2.6.
+
+`recommend` returns the probability of keeping each physical hand and then draws a sample from that distribution with NumPy's PCG64 generator. It never simply returns the more likely option, because that would turn the mixed strategy into a predictable pure strategy. When our two hands show the same shape, the hand to keep is drawn with probability one half. The choice has no strategic effect, but a fixed habit could become a physical tell.
+
+<<include:game>>
+
+<<md>>
+The policies below are used only in the simulations of Section 4.3. Each policy maps a pair of displays to a probability distribution over the shapes it may keep. That lets us compute exact expected payoffs by enumeration and compare them with Monte Carlo estimates. `BestResponsePolicy` is an oracle that knows its target's probabilities. `FictitiousPlayPolicy` learns from history, in the spirit of Brown's fictitious play [13].
+
+<<include:policies>>
+
+<<md>>
+### 3.4 Hand detection and landmarks
+
+#### Choice of tool
+
+The perception problem has three parts: find four hands, tell which player each belongs to, and classify each shape. The resources suggested in the project description point to several tool families. We compared them on the needs of this project before writing any code.
+
+| Option | What it gives | Main drawback here |
+|---|---|---|
+| CNN image classifier trained on the Kaggle RPS images [6, 7] | one label per image | needs one hand per image, so a separate detector is still required; learns the dataset's background and orientation (tested in Section 4.4.4) |
+| YOLO-style detector fine-tuned on RPS boxes [25] | boxes and labels in one pass | needs many labelled four-hand boxes we do not have; boxes carry no finger geometry, so orientation must be learned too |
+| SAM 2 segmentation [26] | precise hand masks | promptable segmentation, not recognition; still needs a classifier; heavy for a laptop CPU |
+| MediaPipe Hand Landmarker [1, 5] | hand boxes, 21 keypoints in image and in metric 3D, handedness | pretrained, so we cannot easily retrain the detector; detection of fists and small hands is weaker (measured in Section 4.5) |
+
+We chose MediaPipe for four reasons rooted in the problem. First, the landmarks give finger geometry directly. Rock, Paper and Scissors are defined by which fingers are straight, and that is a function of joint angles, so very little training data is needed. Second, landmarks give orientation for free. The vector from the wrist to the base of the middle finger tells us which way a hand points, which is exactly the player-assignment cue. Third, the model was trained on tens of thousands of real-world images with varied backgrounds and lighting [1, 4], which reduces our dependence on a small single-background dataset. Fourth, it runs in real time on a CPU and is released under the Apache 2.0 licence.
+
+#### How MediaPipe Hands works
+
+MediaPipe Hands is a two-stage network pipeline [1]. A single-shot palm detector, similar in design to BlazeFace [3], scans the image at low resolution. It detects palms rather than whole hands, because palms are rigid and roughly square, so they are easier to box than articulated fingers. The detector also returns a few palm keypoints, from which the hand's in-plane rotation is computed. Each palm box is then expanded, rotated upright and cropped. A second network regresses twenty-one keypoints from the crop. It outputs image coordinates with relative depth, a metric 3D version called world landmarks (in metres, centred on the hand), and a handedness score. We use the Tasks API with the official `hand_landmarker.task` bundle (float16, version 1). The bundle is verified by SHA-256 hash when the notebook starts.
+
+#### What was needed to make it work: tiled, rotation-aware detection
+
+Plain MediaPipe with `num_hands = 4` missed many hands in our four-hand scenes, fists most often. A likely reason is that a fist seen from above shows little of the palm appearance the detector was built around. Two further effects add up. The palm detector looks at a downscaled version of the whole image, so each of four hands covers only a small part of the detector's input. The opponent's hands are also upside down, an orientation the detector handles less well.
+
+The `HandDetector` class runs extra detection passes. Each pass looks at an overlapping region of the image: the top half, the bottom half and four quadrants, each sixty percent of the image in width and height. Regions holding the opponent's hands are rotated by 180 degrees before detection, so those hands appear upright to the network. Landmarks are then mapped back to original pixel coordinates by undoing the rotation and the crop offset:
+
+$$
+x_{\text{orig}} = x_0 + \begin{cases} w - x_{\text{tile}} & \text{rotated}\\ x_{\text{tile}} & \text{otherwise}\end{cases},\qquad
+y_{\text{orig}} = y_0 + \begin{cases} h - y_{\text{tile}} & \text{rotated}\\ y_{\text{tile}} & \text{otherwise}\end{cases}
+$$
+
+The same hand is usually found by several passes. Duplicates are merged by greedy non-maximum suppression on the landmark bounding boxes. Two boxes count as the same hand when their intersection over union is high, or when the smaller box lies mostly inside the larger one. The second test removes partial detections of a hand that a tile cuts in two. Candidates found by more passes are preferred, then larger boxes, then higher scores.
+
+Development runs of the robustness tests showed a second weakness: the detector is very sensitive to pixel noise, of the kind a webcam produces in dim light. A mild Gaussian low-pass filter applied before detection fixes most of this. The filter width scales with image size. We chose the filter width on separate validation scenes (Section 3.10) and then kept it fixed for every reported test. The deployed detector is therefore `quads` with the pre-filter. All configurations are compared on identical scenes in Section 4.5.
+
+<<include:perception>>
+
+<<md>>
+### 3.5 Player assignment and physical hands
+
+For each hand let $\mathbf{d}$ be the image vector from the wrist (landmark 0) to the base of the middle finger (landmark 9). Image $y$ grows downward, so the cosine of the angle between $\mathbf{d}$ and "up" is
+
+$$
+\text{upness}=\frac{-d_y}{\lVert\mathbf{d}\rVert}\in[-1,\,1].
+$$
+
+A hand with positive upness points up the image and is ours. A hand with negative upness is the opponent's. When exactly four hands are detected we force a two-and-two split by ranking upness, so a single tilted hand does not break the assignment. As a cross-check, a position rule assigns the two lowest hands to us. The system reports a warning when the two rules disagree, or when the smallest margin between the groups is close to zero. Section 4.5 measures both rules as the hands rotate.
+
+We use wrist-to-middle-finger rather than wrist-to-fingertip, because the fingertips move with the gesture. In a fist the middle fingertip folds back toward the wrist, while the knuckle stays in place.
+
+Physical sides come from image position. Within each player's pair, the hand with the smaller palm-centre $x$ is on the image left. With our camera setup, the image left is our left hand and the opponent's right hand. MediaPipe also reports a handedness label, but we do not use it, for three reasons. First, its convention assumes a mirrored selfie image, so its meaning depends on the camera. Second, we have no ground truth to validate it on our data. Third, handedness cannot say who owns a hand, since both players have a left and a right hand. Image position answers the question the player actually needs answered, which is "the hand on my left or the hand on my right". Section 4.5.5 reports how stable the handedness label is.
+
+<<include:assignment>>
+
+<<md>>
+### 3.6 Hand-shape classification
+
+#### Features that ignore pose
+
+The opponent's hands are upside down, and both players may tilt their hands. The classifier should therefore not care about rotation, position, scale or whether the hand is a left or a right hand. We obtain this invariance by design rather than by data augmentation. All features are computed from MediaPipe's metric 3D world landmarks $\mathbf{W}_0,\dots,\mathbf{W}_{20}$.
+
+For each finger with joint chain $(c_0, c_1, c_2, c_3, c_4)$, where $c_0$ is the wrist, the bend at joint $c_k$ is the angle between consecutive bones:
+
+$$
+\theta_k=\arccos\frac{(\mathbf{W}_{c_k}-\mathbf{W}_{c_{k-1}})\cdot(\mathbf{W}_{c_{k+1}}-\mathbf{W}_{c_k})}{\lVert\mathbf{W}_{c_k}-\mathbf{W}_{c_{k-1}}\rVert\,\lVert\mathbf{W}_{c_{k+1}}-\mathbf{W}_{c_k}\rVert},\qquad k=1,2,3 .
+$$
+
+A straight finger has bends near zero, and a curled finger has large bends. We add, for each finger, the ratio of the wrist-to-tip distance to the wrist-to-knuckle distance and the tip-to-palm-centre distance divided by palm length. We also add the spread angle and the tip distance between index and middle finger, the gap between the thumb and index tips, and the gap between the ring and pinky tips. That gives thirty features in total.
+
+Angles and length ratios do not change under rotation, translation, uniform scaling or reflection. If $\mathbf{W}' = sR\mathbf{W} + \mathbf{t}$ with $R$ orthogonal (rotation or reflection) and $s > 0$, every bone vector is multiplied by $sR$. Dot products and norms are scaled by the same factor, so all ratios and angles stay the same. One classifier therefore serves upright and upside-down hands and left and right hands. Section 4.4 confirms this empirically on rotated test images.
+
+An alternative feature set, `canonical_coordinates`, uses the raw 2D landmarks rotated to a standard pose. It is kept for comparison.
+
+<<include:features>>
+
+<<md>>
+#### Classifiers
+
+The rule-based classifier needs almost no data and serves as an interpretable baseline. A finger counts as extended when the sum of its two distal bends is small. Soft extension scores for the index, middle, ring and pinky fingers are compared with three templates, and the closest template wins. The only tuned value is the bend threshold.
+
+The machine-learning candidates are logistic regression, k-nearest neighbours, an RBF support vector machine (with Platt-calibrated probabilities), a random forest and a small multilayer perceptron, all from scikit-learn [17]. Every classifier returns class probabilities. `ShapeClassifier` adds a reject option: a prediction whose top probability is below a threshold is flagged as uncertain, and the display then warns the user.
+
+<<include:classifiers>>
+
+<<md>>
+#### Training data and model selection
+
+We train on the Rock-Paper-Scissors image set of de la Bruère-Terreault [6], a CC BY-SA 4.0 collection of real hands photographed from above on a green background. We used a balanced selection with equal numbers of the three shapes. The images were split once, stratified by class, into a training part (eighty percent) and a test part (twenty percent) with a fixed seed. The test part is stored in `data/rps_test_hands/` and is never used for training or tuning. It provides every test result in Section 4.4 and every hand in the synthetic scenes of Section 4.5.
+
+The dataset images all show hands pointing left. Each training image was therefore processed at four rotations, in quarter turns, to cover every hand direction in our scenes. The features are already invariant, so this is less a data augmentation than a check that MediaPipe's landmarks stay stable under rotation. Landmarks for the training part are cached in `data/cache/`. The cache is rebuilt automatically if the original images are placed in `data/rps-cv-images/`.
+
+The four rotations of one photo are strongly correlated. Splitting them across folds would leak information, so cross-validation uses `StratifiedGroupKFold` with the photo as the group. We select the model with the one-standard-error rule [28]. Among the candidates whose mean cross-validated accuracy is within one standard error of the best, we pick the simplest. When several models are statistically tied, this favours the model least likely to overfit the quirks of one dataset.
+
+<<include:dataset>>
+
+<<code>>
+from sklearn.model_selection import StratifiedGroupKFold, cross_validate
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.metrics import accuracy_score, f1_score, confusion_matrix, classification_report
+
+RAW_DATASET_DIR = DATA_DIR / "rps-cv-images"        # optional: original images (Kaggle / GitHub)
+TRAIN_CACHE = DATA_DIR / "cache" / "drgfreeman_train_landmarks.npz"
+
+if not TRAIN_CACHE.exists() and RAW_DATASET_DIR.exists():
+    # Rebuild the cache from the original images (about two minutes on a laptop).
+    split = pd.read_csv(DATA_DIR / "drgfreeman_split.csv")
+    tr = split[split.split == "train"]
+    folder = {"R": "rock", "P": "paper", "S": "scissors"}
+    files = [RAW_DATASET_DIR / folder[l] / f for f, l in zip(tr.file, tr.label)]
+    tab = extract_landmark_table(files, tr.label.values, rotations=(0, 1, 2, 3))
+    np.savez_compressed(TRAIN_CACHE, files=tr.file.values, **tab)
+
+train = np.load(TRAIN_CACHE, allow_pickle=True)
+det = train["detected"]
+X_train = np.array([feature_vector(w) for w in train["world"][det]])
+y_train = train["label"][det]
+g_train = train["idx"][det]
+print(f"training photos: {len(np.unique(train['idx']))}, rotated views: {len(det)}, "
+      f"views with a detected hand: {det.sum()} ({det.mean():.1%})")
+
+# Candidate models, listed from simplest to most complex (used by the 1-SE rule).
+CANDIDATES = {
+    "rule-based (1 parameter)": RuleBasedClassifier(),
+    "logistic regression": make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=3000)),
+    "k-nearest neighbours": make_pipeline(StandardScaler(), KNeighborsClassifier(n_neighbors=7)),
+    "SVM (RBF, calibrated)": make_pipeline(StandardScaler(), CalibratedClassifierCV(SVC(C=10, gamma="scale"), cv=3)),
+    "random forest": RandomForestClassifier(n_estimators=300, random_state=SEED, n_jobs=-1),
+    "MLP (64-32)": make_pipeline(StandardScaler(), MLPClassifier(hidden_layer_sizes=(64, 32), alpha=1e-3,
+                                                                  max_iter=2000, random_state=SEED)),
+}
+cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+cv_rows = []
+for name, model in CANDIDATES.items():
+    res = cross_validate(model, X_train, y_train, groups=g_train, cv=cv,
+                         scoring=["accuracy", "f1_macro"], n_jobs=1)
+    acc, f1 = res["test_accuracy"], res["test_f1_macro"]
+    cv_rows.append({"model": name, "CV accuracy (mean)": acc.mean(), "SE": acc.std(ddof=1) / np.sqrt(len(acc)),
+                    "macro F1 (mean)": f1.mean(), "fit time per fold (s)": res["fit_time"].mean()})
+cv_table = pd.DataFrame(cv_rows).set_index("model")
+best = cv_table["CV accuracy (mean)"].idxmax()
+threshold = cv_table.loc[best, "CV accuracy (mean)"] - cv_table.loc[best, "SE"]
+eligible = [m for m in CANDIDATES if cv_table.loc[m, "CV accuracy (mean)"] >= threshold]
+CHOSEN = eligible[0]
+cv_table["within 1 SE of best"] = cv_table["CV accuracy (mean)"] >= threshold
+print(f"best mean: {best}; one-SE threshold = {threshold:.4f}; chosen (simplest eligible): {CHOSEN}")
+cv_table.style.format({"CV accuracy (mean)": "{:.4f}", "SE": "{:.4f}", "macro F1 (mean)": "{:.4f}",
+                       "fit time per fold (s)": "{:.2f}"})
+
+<<code>>
+# Fit the chosen model on all training views and wrap it with the reject option.
+final_model = CANDIDATES[CHOSEN].fit(X_train, y_train)
+classifier = ShapeClassifier(final_model, CHOSEN, reject_below=0.55)
+rule_model = RuleBasedClassifier().fit(X_train, y_train)
+
+fig, ax = plt.subplots(figsize=(6, 3.2))
+grid, accs = rule_model.fit_curve_
+ax.plot(grid, accs, marker="o", ms=4)
+ax.axvline(rule_model.threshold_deg, ls="--", lw=1)
+ax.set_xlabel("bend threshold for an 'extended' finger (degrees)")
+ax.set_ylabel("training accuracy")
+ax.set_title(f"Rule-based baseline: chosen threshold {rule_model.threshold_deg:.0f} deg")
+plt.tight_layout(); plt.show()
+
+<<md>>
+### 3.7 The integrated system and the display
+
+`RPS1System` connects the parts. `analyze` runs detection, assignment and classification and records the time each step takes. It returns a `SceneAnalysis` that carries the game state and any warnings. `recommend` solves the game and samples the hand to keep. `judge` handles the Stage-2 photo and announces the winner.
+
+`show_recommendation` draws the annotated photo. The hand to keep has a thick box, and the hand to withdraw has a dashed box with a cross. Next to the photo it shows the payoff matrix, the probability of keeping each physical hand and the sampled instruction in words, for example "KEEP your LEFT hand (Paper), WITHDRAW your RIGHT hand (Scissors)". In private mode the probabilities are shown but the sampled action is hidden. This matters because revealing our choice before the opponent commits would destroy the simultaneous-move structure that the analysis assumes. `load_rgb` honours the EXIF orientation flag, since phone photos are often stored sideways. It also downsizes very large photos, which do not improve landmark accuracy.
+
+<<include:system>>
+
+<<include:display>>
+
+<<md>>
+### 3.8 Webcam capture
+
+`WebcamCapture` wraps OpenCV's `VideoCapture` as a context manager. It discards a few frames after opening so automatic exposure can settle, and it converts OpenCV's BGR frames to RGB. The live demo in Section 4.9 and the helper script `tools/capture_images.py` both use it. In Google Colab the code runs on a cloud machine without a camera, so `ColabCamera` takes the photo through the browser instead and offers the same `capture` and `save` methods.
+
+<<include:capture>>
+
+<<md>>
+### 3.9 Evaluation methodology
+
+The project asks us to evaluate hand detection, player assignment and shape classification separately, and to test the strategy on known hand shapes. We use the following measures. Each test result counts hands, so these are binomial proportions.
+
+$$
+\text{recall}=\frac{TP}{TP+FN},\qquad \text{precision}=\frac{TP}{TP+FP},\qquad
+\text{assignment accuracy}=\frac{\#\{\text{detected hands given the correct player}\}}{\#\{\text{detected hands}\}}
+$$
+
+$$
+\text{shape accuracy}=\frac{\#\{\text{detected hands with the correct shape}\}}{\#\{\text{detected hands}\}},\qquad
+\text{scene accuracy}=\frac{\#\{\text{photos with all four hands found, assigned, placed and classified correctly}\}}{\#\{\text{photos}\}}
+$$
+
+Scene accuracy is the number that matters for play, since the recommendation is correct only if the whole state is correct. A detection counts as a true positive when its palm centre falls inside the mask of a ground-truth hand. A second detection inside the same mask counts as a false positive.
+
+Experimental error is reported as 95 % confidence intervals. For proportions we use the Wilson score interval [14], which behaves well when a proportion is close to 0 or 1 or the sample is small, where the usual normal interval fails:
+
+$$
+\frac{\hat p+\frac{z^2}{2n}}{1+\frac{z^2}{n}}\ \pm\ \frac{z}{1+\frac{z^2}{n}}\sqrt{\frac{\hat p(1-\hat p)}{n}+\frac{z^2}{4n^2}},\qquad z=1.96 .
+$$
+
+Mean payoffs use $t$-intervals. When two detector configurations are run on the same scenes, we compare their scene accuracy with McNemar's exact test on the discordant pairs [27]. Sampling frequencies are checked against the target probabilities with a chi-square goodness-of-fit test.
+
+We use four test sets with different purposes.
+
+1. Strategy tests use known hand shapes and no images (Section 4.3).
+2. Held-out single-hand photos of real hands, each at four rotations, test the classifier (Section 4.4).
+3. Synthetic four-hand scenes are built from the held-out hands by cutting them out of the green background and placing them on new backgrounds with controlled rotation, lighting, blur, noise and size (Section 4.5). Every factor can be varied on its own while hands and layout stay fixed. This paired design isolates the effect of each factor. The scenes are realistic in content but not in context, so they measure robustness rather than real-world accuracy.
+4. The team's own Stage-1 photographs, labelled by hand, measure real-world accuracy (Section 4.6).
+
+The synthetic scene generator and the scoring code are below. Every random draw uses a seeded generator, so each benchmark produces the same scenes on every run.
+
+<<include:benchmark>>
+
+<<md>>
+### 3.10 Tuning the noise pre-filter on validation scenes
+
+Development runs of the robustness sweeps showed that detection collapses when pixel noise is added. Before any reported test we therefore compared candidate Gaussian pre-filters on validation scenes. These scenes are generated with a seed that no reported benchmark uses, so the choice does not peek at test results. Each candidate filter width is run on the same scenes at three noise levels, and the width with the best mean scene accuracy is deployed.
+
+<<code>>
+hand_pool = {code: sorted((DATA_DIR / "rps_test_hands" / name).glob("*.jpg"))
+             for name, code in {"rock": "R", "paper": "P", "scissors": "S"}.items()}
+VAL_SEED = SEED + 999                     # validation scenes only
+N_VAL = 10 if QUICK_RUN else 30
+val_rows = []
+nominal_val = dict(background="mixed", rot_jitter=10.0, brightness=(0.9, 1.1), blur_sigma=0.0, hand_scale=1.0)
+for sigma in [0.0, 1.0, 1.5, 2.5]:
+    det_v = HandDetector(config="quads", preblur_sigma=sigma)
+    sys_v = RPS1System(det_v, classifier, seed=SEED)
+    for noise in [2, 10, 20]:
+        df_v, dh_v = run_benchmark(sys_v, hand_pool, SceneSpec(noise_std=noise, **nominal_val), N_VAL, VAL_SEED)
+        val_rows.append({"pre-filter sigma (px @ 960)": sigma, "noise std": noise,
+                         "hand recall": dh_v["detected"].mean(), "scene accuracy": df_v["scene_ok"].mean(),
+                         "ms per scene": df_v["ms"].mean()})
+    det_v.close()
+val = pd.DataFrame(val_rows)
+display(val.pivot(index="pre-filter sigma (px @ 960)", columns="noise std", values="scene accuracy").style.format("{:.3f}"))
+val_mean = val.groupby("pre-filter sigma (px @ 960)")[["scene accuracy", "ms per scene"]].mean()
+BEST_PREBLUR = float(val_mean["scene accuracy"].idxmax())
+print(f"deployed pre-filter sigma (best mean scene accuracy on validation scenes): {BEST_PREBLUR}")
+val_mean.style.format("{:.3f}")
+
+<<md>>
+The selected width, `BEST_PREBLUR`, is passed to the deployed detector in Section 4.1 and stays fixed for every reported test. Note that the filter is chosen for robustness to noise. On scenes with little noise it is not expected to change accuracy, and Section 4.5.1 checks this.
+

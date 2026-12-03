@@ -1,0 +1,429 @@
+<<md>>
+# AISE 3350A FW26 Project Report
+## An AI-Assisted Player for Rock-Paper-Scissors-Minus-One (RPS-1)
+
+Western University, Faculty of Engineering, Department of Electrical and Computer Engineering
+AISE 3350A: Cyber-Physical Systems Theory. Instructor: Prof. Elvis Chen
+
+> TEAM TODO: replace the group number and the table below with your real details, then delete this line.
+
+Group: `[group number]`
+
+| Team member | Student number | Western email |
+|---|---|---|
+| `[Name 1]` | `[#########]` | `[uwo id]@uwo.ca` |
+| `[Name 2]` | `[#########]` | `[uwo id]@uwo.ca` |
+| `[Name 3]` | `[#########]` | `[uwo id]@uwo.ca` |
+| `[Name 4]` | `[#########]` | `[uwo id]@uwo.ca` |
+| `[Name 5]` | `[#########]` | `[uwo id]@uwo.ca` |
+
+The contribution statement is in [Section 7](#7-team-contributions).
+
+<<md>>
+## Abstract
+
+This project builds a complete sense, decide and act loop for the two-stage hand game Rock-Paper-Scissors-Minus-One. A camera photographs the four hands shown in Stage 1. A pretrained MediaPipe hand landmark network finds each hand and returns twenty-one 3D keypoints. A geometric rule then assigns every hand to a player, and a small classifier trained on joint-angle features labels each hand as Rock, Paper or Scissors. A zero-sum game solver computes the optimal probability of keeping each of our two hands, samples one action from that distribution and shows the recommendation on screen. A human player carries it out.
+
+On the theory side we solve the full two-stage game by backward induction. The solution answers the open questions in the Week 2 lecture. Identical-shape displays are dominated and should never be shown. In Stage 1 each of the three mixed pairs should be shown with equal probability. In Stage 2 a player should keep the shape shared with the opponent two times out of three. The player whose unshared shape beats the shared shape then has a guaranteed edge. On the engineering side we found that plain MediaPipe misses many hands in a four-hand scene, especially fists. A tiled, rotation-aware detection scheme fixed most of these misses. We also show why a landmark-based design is far more robust than a pixel classifier trained on a single-background dataset. All claims are backed by simulations and by tests with confidence intervals, kept separate for perception and for decision making.
+
+The headline numbers are collected in the table below. Each one is recomputed when the notebook runs, in the section listed.
+
+| Result | Where it is computed |
+|---|---|
+| Optimal Stage-2 strategy, exploitability, sampling check | Section 4.3 |
+| Classifier accuracy on held-out real hands (all orientations) | Section 4.4 |
+| Pixel baseline versus landmark pipeline under domain shift | Section 4.4.4 |
+| Four-hand scene accuracy, detector ablation, robustness curves | Section 4.5 |
+| Accuracy on the team's own photographs | Section 4.6 |
+| Effect of perception errors on expected payoff | Section 4.7 |
+| End-to-end latency | Section 4.8 |
+
+<<md>>
+## Contents
+
+1. [Introduction](#1-introduction)
+2. [Theory: solving RPS-1](#2-theory-solving-rps-1)
+3. [Methods and implementation](#3-methods-and-implementation)
+4. [Results](#4-results)
+5. [Discussion](#5-discussion)
+6. [Conclusion](#6-conclusion)
+7. [Team contributions](#7-team-contributions)
+8. [Bibliography](#8-bibliography)
+9. [Appendix: reproducibility](#9-appendix-reproducibility)
+
+### Setup in brief
+
+The notebook expects this folder layout. All paths are relative to the notebook, so the folder can be moved anywhere.
+
+```
+RPS1_Project/
+  RPS1_Project_Report.ipynb      <- this notebook
+  requirements.txt               <- pip dependencies
+  models/hand_landmarker.task    <- MediaPipe model bundle (downloaded automatically if missing)
+  sample_images/                 <- the five demonstration images + expected_labels.csv
+  data/rps_test_hands/           <- held-out real hand photos (test split, never used for training)
+  data/cache/                    <- cached training landmarks and thumbnails
+  data/real_test/                <- the team's own labelled Stage-1 photos + labels.csv
+  tools/capture_images.py        <- optional webcam helper for collecting test photos
+```
+
+Install once with Python 3.10 to 3.13:
+
+```
+python -m venv .venv
+source .venv/bin/activate          (Windows: .venv\Scripts\activate)
+pip install -r requirements.txt
+jupyter lab RPS1_Project_Report.ipynb
+```
+
+Then choose Kernel, Restart and Run All. A full run takes several minutes on a laptop CPU because of the robustness benchmarks. Set `QUICK_RUN = True` in the code cell below for a faster run with smaller benchmarks. Section 4.1 is the user guide for running the system on a new image or on a webcam.
+
+### Running in Google Colab
+
+1. Unzip `RPS1_Project.zip` on your computer and drag the `RPS1_Project` folder into My Drive. Uploading the zip file itself to My Drive also works; the notebook unzips it there on the first run.
+2. In Google Drive, open `RPS1_Project/RPS1_Project_Report.ipynb` with Google Colaboratory.
+3. Choose Runtime, Run all, and allow access to Google Drive when asked. The first code cell installs MediaPipe and switches to the project folder.
+4. If Colab asks to restart the session after the install, restart it and choose Run all again.
+5. Photos added to the Drive folder (`sample_images/`, `data/real_test/images/`) are used on the next run and kept between sessions.
+6. In Colab the live demo (Section 4.9) uses the browser's camera: allow access, then press Capture. The helper script `tools/capture_images.py` needs a local Python install, so in Colab take test photos with a phone and upload them to Drive instead.
+
+The cell below does nothing when the notebook runs on a local computer.
+
+<<code>>
+# ---------------------------------------------------------------------------
+# Google Colab setup (skipped automatically when the notebook runs locally)
+# ---------------------------------------------------------------------------
+import os, sys, subprocess, zipfile, importlib.util
+from pathlib import Path
+
+IN_COLAB = "google.colab" in sys.modules
+COLAB_PROJECT = ""     # optional: full path to the RPS1_Project folder if it is not found automatically
+GITHUB_REPO = "https://github.com/xie-2/RPS-1.git"   # cloned into Drive if the folder is not there
+
+if IN_COLAB:
+    if importlib.util.find_spec("mediapipe") is None:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "mediapipe"], check=True)
+    from google.colab import drive
+    drive.mount("/content/drive")
+    root = Path("/content/drive/MyDrive")
+    found = [Path(COLAB_PROJECT)] if COLAB_PROJECT else (
+        [root / "RPS1_Project"] + sorted(root.glob("*/RPS1_Project")) + sorted(root.glob("*/*/RPS1_Project")))
+    project = next((p for p in found if (p / "sample_images").is_dir()), None)
+    if project is None:
+        zips = [z for z in [root / "RPS1_Project.zip"] + sorted(root.glob("*/RPS1_Project.zip")) if z.exists()]
+        if zips:
+            with zipfile.ZipFile(zips[0]) as z:
+                z.extractall(zips[0].parent)       # inside Drive, files and results persist between sessions
+            project = zips[0].parent / "RPS1_Project"
+        elif GITHUB_REPO and subprocess.run(["git", "clone", "-q", "--depth", "1", GITHUB_REPO,
+                                             str(root / "RPS1_Project")]).returncode == 0:
+            project = root / "RPS1_Project"        # cloned from GitHub into Drive
+        else:
+            from google.colab import files
+            print("RPS1_Project was not found in Google Drive. Please upload RPS1_Project.zip.")
+            zip_path = Path("/content") / next(iter(files.upload()))
+            with zipfile.ZipFile(zip_path) as z:
+                z.extractall(root)
+            project = root / "RPS1_Project"
+    os.chdir(project)
+    print("Colab working folder:", project)
+else:
+    print("Running locally: no Colab setup needed.")
+
+<<code>>
+# ---------------------------------------------------------------------------
+# Run-time switches
+# ---------------------------------------------------------------------------
+QUICK_RUN = False      # True: smaller benchmarks (about 4x faster), same code paths
+USE_WEBCAM = False     # True: enable the live webcam demo in Section 4.9
+PRIVATE_MODE = False   # True: hide the sampled recommendation until the operator reveals it
+
+<<include:imports>>
+
+<<code>>
+# Record the software environment for reproducibility (see Section 9).
+def environment_report():
+    import sklearn, scipy, matplotlib
+    rows = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "numpy": np.__version__, "scipy": scipy.__version__, "pandas": pd.__version__,
+        "scikit-learn": sklearn.__version__, "matplotlib": matplotlib.__version__,
+        "opencv": cv2.__version__, "mediapipe": mp.__version__, "pillow": Image.__version__,
+    }
+    return pd.Series(rows, name="version").to_frame()
+
+ensure_hand_model()
+print("Hand model:", HAND_MODEL_PATH, "| SHA-256 verified:", sha256_of(HAND_MODEL_PATH) == HAND_MODEL_SHA256)
+environment_report()
+
+<<include:style>>
+
+<<code>>
+use_report_style()
+
+<<md>>
+## 1. Introduction
+
+### 1.1 Motivation
+
+A cyber-physical system couples computation with the physical world through sensing and actuation. Self-driving cars, surgical navigation systems and smart grids all repeat the same loop. They sense the state of the world, estimate what is happening, decide what to do and then act, often under time pressure and against uncertainty. The design problem is never only about the algorithm. It is about how errors in sensing travel through the decision and change what happens physically.
+
+This project builds a small but complete version of that loop around a hand game. A webcam senses the physical state, which is the four hands on the table. Computer vision turns pixels into a symbolic game state. Game theory turns the state into a decision. A human carries out the decision, so the system is a human-in-the-loop CPS. The human is the actuator, and the screen is the interface between the computer and the actuator. The setting is playful, but each part maps onto a real engineering concern. Perception must be robust to lighting and pose. The decision must be correct under the stated objective. The whole loop must finish before the next call of "minus one".
+
+### 1.2 Why Rock-Paper-Scissors-Minus-One
+
+RPS-1 is a variant of Rock Paper Scissors. Both players show two hands at once, and after seeing all four hands each player withdraws one hand at the same moment. The remaining hands are then scored with the usual rules. The game became widely known after it appeared in the first episode of the second season of the Netflix series Squid Game, released in December 2024 [24]. It is a good test bed for this course for four reasons.
+
+First, it is intransitive. Rock beats Scissors, Scissors beats Paper and Paper beats Rock, so no single shape is best, and good play needs randomisation. Second, it is zero-sum. One player's gain is the other's loss, so the minimax theorem guarantees an optimal mixed strategy and a well-defined value. Third, it has two stages. The Stage-2 choice is made with public information about Stage 1, which makes it a natural example of backward induction and subgame perfection. Fourth, the state space is small enough to solve exactly, so we can check the solver, the sampler and the perception pipeline against known answers. That is rare for real decision systems and very useful for testing.
+
+### 1.3 Objectives and scope
+
+The system must do the following:
+
+1. Take a photo of the four Stage-1 hands, from a file or a webcam.
+2. Detect the four hands and assign two to us (upright in the image) and two to the opponent (upside down).
+3. Classify every hand as Rock, Paper or Scissors.
+4. Solve the Stage-2 game, display the probability of keeping each of our physical hands, sample a recommendation from those probabilities and show clearly which hand to keep.
+5. Optionally judge the Stage-2 photo (one hand per player) and announce the winner, as required in the lecture's project outline.
+
+Supported inputs. All nine ordered Stage-1 displays are supported for both players, including identical pairs such as Rock + Rock. The solver treats an identical pair as a player with a single available shape, which gives a one-row or one-column game. When our own hands are identical the recommendation is to keep either hand, chosen at random. Outside the supported conditions are scenes with more or fewer than four visible hands, hands overlapping each other, and camera setups where the hands of the two players do not point in roughly opposite directions in the image. In these cases the system reports the problem instead of guessing.
+
+### 1.4 Structure of the report
+
+Section 2 derives the optimal strategy, including the full two-stage solution. Section 3 explains each component and contains its implementation. Section 4 starts with a user guide and then reports the evaluation. Tests of the strategy use known hand shapes, so perception errors can be told apart from decision errors. Section 5 discusses design choices, failures, limitations and societal impact. Sections 6 to 8 contain the conclusion, contributions and references.
+
+<<md>>
+## 2. Theory: solving RPS-1
+
+### 2.1 RPS-1 as a strategic game
+
+Following the lecture [30], a strategic game needs a set of players, a set of actions for each player and preferences over action profiles. RPS-1 has two stages, so we model it as an extensive-form game with simultaneous moves inside each stage.
+
+| Element | RPS-1 |
+|---|---|
+| Players | Player 1 (us) and Player 2 (the opponent) |
+| Stage-1 actions | an ordered pair of shapes, one per hand: 9 options (RR, RP, RS, PR, PP, PS, SR, SP, SS) |
+| Information after Stage 1 | both displays are public |
+| Stage-2 actions | keep one of the two displayed shapes (withdraw the other) |
+| Payoff to Player 1 | +1 win, 0 tie, -1 loss, judged on the kept shapes; Player 2 receives the negative |
+
+The order of the two hands does not change which shapes are available in Stage 2, so the nine ordered displays collapse into six strategically different displays. Three are identical pairs (RR, PP, SS) and three are mixed pairs (RP, RS, PS). Order still matters physically, because the recommendation must name a real hand. Section 3.4 handles that.
+
+The payoff function for a single comparison is
+
+$$
+u(a,b)=\begin{cases}+1 & a \text{ beats } b\\ 0 & a=b\\ -1 & b \text{ beats } a\end{cases}
+\qquad\text{with}\qquad R \succ S,\; S \succ P,\; P \succ R .
+$$
+
+Because Stage-1 actions are observed before Stage 2, every Stage-1 outcome starts a proper subgame. A subgame-perfect equilibrium is found by backward induction. We first solve every Stage-2 subgame, then replace each subgame by its value and solve the resulting Stage-1 game. The project specification asks for the Stage-2 recommendation. We solve both stages because the Stage-1 answer is what the lecture's final slides ask for, and because it tells a player which displays to aim for.
+
+### 2.2 Zero-sum matrix games and mixed strategies
+
+A Stage-2 subgame is a matrix game. Rows are the shapes we can keep, columns the shapes the opponent can keep, and entries are our payoffs. A mixed strategy is a probability vector. If we play $x$ over rows and the opponent plays $y$ over columns, our expected payoff is
+
+$$
+E(x,y)=x^{\top}Ay=\sum_i\sum_j x_i\,A_{ij}\,y_j .
+$$
+
+The minimax theorem of von Neumann [10] states that every finite two-player zero-sum game has a value $v$ and optimal strategies $x^{*}$ and $y^{*}$ such that
+
+$$
+\max_{x}\min_{y}x^{\top}Ay=\min_{y}\max_{x}x^{\top}Ay=v .
+$$
+
+The pair $(x^{*},y^{*})$ is a Nash equilibrium [11]. Neither player can gain by changing strategy alone, as stated in the lecture. In zero-sum games equilibria have two extra properties that matter for an assistant. All equilibria give the same value, and equilibrium strategies are interchangeable. Our recommendation is therefore optimal whichever equilibrium strategy the opponent uses. It also guarantees at least $v$ against any opponent strategy at all, since
+
+$$
+x^{*\top}Ay\ \ge\ v\quad\text{for every } y .
+$$
+
+Two tools from the lecture simplify the search.
+
+Dominance. If one row is at least as good as another against every column, and strictly better against some column, the worse row can be removed.
+
+Equalising (indifference) principle. In a mixed equilibrium, every pure action that is used with positive probability must earn the same expected payoff against the opponent's mixture. Otherwise the player would move probability to the better action. The project notebook makes this point too. Equality is required only for the actions in the support, not for every action.
+
+### 2.3 Closed-form solution of a 2x2 game
+
+Write a general Stage-2 game as
+
+$$
+A=\begin{pmatrix} a & b\\ c & d\end{pmatrix},\qquad x=(p,\,1-p),\qquad y=(q,\,1-q).
+$$
+
+Step 1 checks for a saddle point. If the largest row minimum equals the smallest column maximum, pure strategies are optimal and the game value is that number.
+
+Step 2 applies when there is no saddle point. Then both players mix. The row player chooses $p$ so that the column player's two options give the same payoff, and the column player chooses $q$ the same way:
+
+$$
+p\,a+(1-p)\,c=p\,b+(1-p)\,d,\qquad q\,a+(1-q)\,b=q\,c+(1-q)\,d .
+$$
+
+Solving gives, with $D=a-b-c+d$,
+
+$$
+p^{*}=\frac{d-c}{D},\qquad q^{*}=\frac{d-b}{D},\qquad v=\frac{ad-bc}{D}.
+$$
+
+For the example in the project description (we show Paper + Scissors, the opponent shows Paper + Rock) the matrix and solution are
+
+$$
+A=\begin{pmatrix} 0 & 1\\ 1 & -1\end{pmatrix}\ \Rightarrow\ D=-3,\quad p^{*}=\tfrac{2}{3}\ (\text{Paper}),\quad q^{*}=\tfrac{2}{3}\ (\text{Paper}),\quad v=+\tfrac{1}{3}.
+$$
+
+For the lecture example (we show Rock + Scissors against Paper + Scissors, rows Rock and Scissors, columns Paper and Scissors) the result is
+
+$$
+A=\begin{pmatrix} -1 & 1\\ 1 & 0\end{pmatrix}\ \Rightarrow\ D=-3,\quad p^{*}=\tfrac{1}{3}\ (\text{Rock}),\quad q^{*}=\tfrac{1}{3}\ (\text{Paper}),\quad v=+\tfrac{1}{3}.
+$$
+
+This matches the lecture slides. Rock is kept with probability one third and Scissors with probability two thirds. The opponent keeps Paper with probability one third and Scissors with probability two thirds. A small point on notation: on the slides about Player 2's strategy, the two expressions are labelled as Player 2's expected payoff. They are in fact Player 1's expected payoff when Player 1 plays Rock or Scissors against Player 2's mixture. Player 2's own payoff is the negative of each expression. Setting them equal is still the right condition, because it makes Player 1 indifferent.
+
+The figure below shows the graphical method for both examples. Each line is our expected payoff against one pure reply of the opponent. A rational opponent picks the reply that is worst for us, so we receive the lower envelope. The best mixture is where the envelope peaks, which is where the two lines cross.
+
+<<code>>
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+p = np.linspace(0, 1, 201)
+cases = [(axes[0], "You: Paper+Scissors  vs  Paper+Rock", ("Paper", "Scissors"),
+          [("opp keeps Paper", 0 * p + 1 * (1 - p)), ("opp keeps Rock", 1 * p - 1 * (1 - p))], 2 / 3),
+         (axes[1], "You: Rock+Scissors  vs  Paper+Scissors", ("Rock", "Scissors"),
+          [("opp keeps Paper", -1 * p + 1 * (1 - p)), ("opp keeps Scissors", 1 * p + 0 * (1 - p))], 1 / 3)]
+for ax, title, (r1, r2), lines, pstar in cases:
+    for k, (lab, yv) in enumerate(lines):
+        ax.plot(p, yv, ls=LINESTYLES[k + 1], lw=1.5, label=lab)
+    env = np.minimum(lines[0][1], lines[1][1])
+    ax.plot(p, env, lw=3.5, label="guaranteed (lower envelope)")
+    v = 1 / 3                                     # exact value from Section 2.3
+    ax.plot([pstar], [v], "o", ms=9, mfc="white", mec="black", mew=2)
+    ax.annotate(f"p* = {pstar:.3f}\nv = +1/3", (pstar, v), (pstar + 0.08, v + 0.45),
+                arrowprops=dict(arrowstyle="->", lw=1.2))
+    ax.axhline(0, lw=0.8, ls=":")
+    ax.set_xlabel(f"p = probability of keeping {r1}  (1 - p for {r2})")
+    ax.set_ylabel("your expected payoff")
+    ax.set_title(title); ax.set_ylim(-1.15, 1.15)
+    ax.legend(loc="lower center", fontsize=8)
+plt.tight_layout(); plt.show()
+
+<<md>>
+### 2.4 Linear-programming formulation
+
+The closed form covers only 2x2 games. For any finite matrix game we compute the solution with linear programming. This also gives an independent check on the closed form. The row player maximises the payoff it can guarantee:
+
+$$
+\begin{aligned}
+\max_{x,\,v}\quad & v\\
+\text{s.t.}\quad & \sum_i A_{ij}\,x_i \ \ge\ v \quad \text{for every column } j,\\
+& \sum_i x_i = 1,\qquad x_i \ge 0 .
+\end{aligned}
+$$
+
+The column player solves the dual problem. It minimises $w$ subject to $\sum_j A_{ij}\,y_j \le w$ for every row $i$. By LP duality the optimal $v$ and $w$ are equal, and that common number is the value of the game. We solve both programs with the HiGHS solver in SciPy [15, 16]. The same routine solves the 6x6 Stage-1 game in Section 2.6.
+
+### 2.5 The three kinds of Stage-2 subgames
+
+Every Stage-2 subgame falls into one of three types. Each has a simple closed-form answer.
+
+Type A: the same mixed pair (for example RP against PR). Both players can keep the same two shapes $\{a,b\}$, where $a$ beats $b$. Keeping $a$ strictly dominates keeping $b$ for both players: $a$ ties against $a$ and wins against $b$, while $b$ loses against $a$ and ties against $b$. Both players keep $a$, the round is a tie and the value is
+
+$$
+v_A = 0 .
+$$
+
+Type B: two different mixed pairs. Any two different mixed pairs share exactly one shape. Call it $s$, and call the unshared shapes $m$ (ours) and $o$ (theirs). The three shapes $s, m, o$ are all different, so they form the whole Rock-Paper-Scissors cycle. Suppose our unshared shape beats the shared shape ($m \succ s$). The cycle then forces $s \succ o$ and $o \succ m$. With rows $(s, m)$ and columns $(s, o)$:
+
+$$
+A=\begin{pmatrix} u(s,s) & u(s,o)\\ u(m,s) & u(m,o)\end{pmatrix}=\begin{pmatrix} 0 & 1\\ 1 & -1\end{pmatrix}
+\ \Rightarrow\ P(\text{keep } s)=\tfrac{2}{3},\quad v_B=+\tfrac{1}{3}.
+$$
+
+If instead the opponent's unshared shape beats the shared shape, the matrix becomes $\begin{pmatrix} 0 & -1\\ -1 & 1\end{pmatrix}$. The optimal probability of keeping $s$ is again $\tfrac{2}{3}$, and the value is $-\tfrac{1}{3}$. This gives a rule that is easy to remember:
+
+> In a Type B subgame each player keeps the shared shape with probability two thirds and the unshared shape with probability one third. The player whose unshared shape beats the shared shape has an expected advantage of one third of a point per round.
+
+Both examples above fit the rule. In the project example the shared shape is Paper and our Scissors beats Paper, so we hold the edge. In the lecture example the shared shape is Scissors and our Rock beats Scissors, so again we hold the edge. Note that the rule does not tell the advantaged player to "play safe". It tells both players to randomise in the same proportions.
+
+Type C: at least one identical pair. A player who shows an identical pair has no choice. The other player simply plays a pure best response, so no randomisation is needed. The table lists every case where the opponent shows an identical pair.
+
+| Our display | Opponent RR | Opponent PP | Opponent SS |
+|---|---|---|---|
+| RP | keep Paper, win (+1) | keep Paper, tie (0) | keep Rock, win (+1) |
+| RS | keep Rock, tie (0) | keep Scissors, win (+1) | keep Rock, win (+1) |
+| PS | keep Paper, win (+1) | keep Scissors, win (+1) | keep Scissors, tie (0) |
+
+Against any identical pair, a mixed pair can always secure at least a tie and wins in two of the three cases.
+
+### 2.6 Stage 1 by backward induction
+
+Replacing each Stage-2 subgame by its value gives a 6x6 zero-sum game over the unordered displays. The matrix is skew-symmetric ($V=-V^{\top}$) because the game treats both players the same way. Two consequences follow at once. The value of the whole game is zero, and both players have the same optimal Stage-1 strategy. This answers the lecture's question about the meaning of the symmetric matrix.
+
+Iterated elimination of dominated strategies removes all three identical pairs. RR is dominated by RP, PP by RP and SS by RS. What remains is a 3x3 game among RP, RS and PS with the structure
+
+$$
+V_{\text{mixed}}=\begin{pmatrix} 0 & +\tfrac13 & -\tfrac13\\ -\tfrac13 & 0 & +\tfrac13\\ +\tfrac13 & -\tfrac13 & 0\end{pmatrix}\quad (\text{rows and columns: RP, RS, PS}).
+$$
+
+This is Rock Paper Scissors again, one level up and scaled by one third. RP beats RS, RS beats PS, and PS beats RP. Its unique equilibrium is uniform, so the optimal display is RP, RS and PS with probability one third each, with the order of the hands chosen at random. Against this equilibrium every identical pair earns an expected payoff of minus two thirds, so no optimal strategy uses one. The exact numbers are recomputed in Section 4.3.
+
+The figure shows the cycle among the mixed pairs. Each arrow points from the advantaged display to the disadvantaged one, with an edge of one third.
+
+<<code>>
+fig, ax = plt.subplots(figsize=(5.2, 4.2))
+pos = {"RP": (0.5, 0.92), "RS": (0.1, 0.18), "PS": (0.9, 0.18)}
+for k, (x, y) in pos.items():
+    ax.add_patch(plt.Circle((x, y), 0.11, fc="white", ec="black", lw=2))
+    ax.text(x, y, k, ha="center", va="center", fontsize=16)
+for a, b in [("RP", "RS"), ("RS", "PS"), ("PS", "RP")]:
+    (x0, y0), (x1, y1) = pos[a], pos[b]
+    d = np.array([x1 - x0, y1 - y0]); d = d / np.linalg.norm(d)
+    ax.annotate("", (x1 - 0.13 * d[0], y1 - 0.13 * d[1]), (x0 + 0.13 * d[0], y0 + 0.13 * d[1]),
+                arrowprops=dict(arrowstyle="-|>", lw=2, mutation_scale=18))
+    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+    ax.text(mx + 0.07 * d[1], my - 0.07 * d[0], "+1/3", ha="center", va="center", fontsize=11)
+ax.text(0.5, 0.5, "show each\nwith prob. 1/3", ha="center", va="center", fontsize=10)
+ax.set_xlim(-0.1, 1.1); ax.set_ylim(0, 1.1); ax.axis("off")
+plt.show()
+
+<<md>>
+### 2.7 The complete optimal strategy
+
+The last lecture slide on strategy asks for a summary with blanks. The analysis above fills them in.
+
+| Lecture prompt | Answer from the analysis |
+|---|---|
+| Never play this combination of hand shapes | any identical pair (RR, PP, SS); each is dominated by a mixed pair |
+| In Stage 1 play only these combinations, with probability | RP, RS and PS, one third each, with the hand order randomised |
+| If the opponent shows the same shape with both hands | keep the shape that beats it if you have one, otherwise the one that ties (pure best response) |
+| If the opponent shows the same pair as you | keep the shape of your pair that beats the other shape; the round ties |
+| If the opponent shows a different mixed pair | keep the shared shape with probability 2/3 and your other shape with probability 1/3; the player whose unshared shape beats the shared shape gains 1/3 per round |
+
+The lecture's four discussion questions are answered as follows.
+
+1. Would you ever show the same shape with both hands? No. It gives up the Stage-2 choice, and it is weakly dominated in the Stage-1 game. Against an equilibrium opponent it loses two thirds of a point per round on average.
+2. What does the symmetric matrix imply? Hand order is irrelevant, which leaves six displays. Because the game is symmetric, the Stage-1 payoff matrix is skew-symmetric, so the game value is zero and both players share one optimal strategy.
+3. What if both show the same pair, for example PR against PR? Both keep Paper and tie, because Paper dominates Rock for both players.
+4. What if they show different pairs, for example PR against RS? The shared shape is Rock. Each player keeps Rock with probability two thirds. The PR player has the edge, since Paper beats Rock, so the value is plus one third for PR.
+
+### 2.8 Interpreting the solution
+
+Optimal does not mean winning every round. In a Type B subgame where we hold the edge and both sides play optimally, the outcome probabilities are
+
+$$
+P(\text{win})=\tfrac{4}{9},\qquad P(\text{tie})=\tfrac{4}{9},\qquad P(\text{loss})=\tfrac{1}{9},\qquad E[\text{payoff}]=\tfrac{1}{3}.
+$$
+
+If ties are replayed, the advantaged player wins four out of five decided rounds. Over the whole game with both players at equilibrium, a third of the rounds are Type A ties and the rest split evenly between advantaged and disadvantaged Type B rounds. That gives
+
+$$
+P(\text{tie})=\tfrac{17}{27}\approx 0.63,\qquad P(\text{win})=P(\text{loss})=\tfrac{5}{27}\approx 0.19,\qquad
+E[\text{rounds until someone wins}]=\frac{1}{1-\tfrac{17}{27}}=\tfrac{27}{10}.
+$$
+
+Ties are therefore the most common outcome, and a decided game usually takes more than one round. Section 4.3 checks these values by simulation.
+
+The "never lose" strategy discussed in the project description is not optimal. Always keeping Paper in the Paper + Scissors against Paper + Rock subgame never loses, but a best-responding opponent answers with Paper every time and holds us to zero. The mixed strategy guarantees one third whatever the opponent does. This is the equalising property: our optimal mixture makes the opponent's choice irrelevant to our expected payoff.
+
+The same property has a cost. An equilibrium strategy does not exploit a weak opponent inside a Type B subgame. Against an opponent who always keeps Paper we still earn exactly one third, while a pure best response would earn one. Exploiting an opponent requires a model of that opponent, and an exploitative strategy can itself be exploited. Studies of human Rock Paper Scissors play find systematic patterns such as win-stay and lose-shift cycling [12], so an adaptive assistant could do better against people. We test this trade-off in Section 4.3.5 and return to it in Section 5.
+
+Finally, the mixed strategy itself need not be secret. The opponent can compute the same probabilities. Only the outcome of our random draw must stay private until both players commit, which is why the display has a private mode.

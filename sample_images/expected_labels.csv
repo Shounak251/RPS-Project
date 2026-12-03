@@ -1,0 +1,6 @@
+image,self_left,self_right,opp_left,opp_right,description
+sample_1.jpg,P,S,P,R,"placeholder composite, table background"
+sample_2.jpg,R,S,P,S,"placeholder composite, gray background"
+sample_3.jpg,R,P,P,R,"placeholder composite, dark background"
+sample_4.jpg,S,R,P,P,"placeholder composite, green background"
+sample_5.jpg,P,R,S,P,"placeholder composite, clutter background"
