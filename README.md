@@ -19,7 +19,7 @@ Tested with Python 3.13 + mediapipe 0.10.32 and Python 3.12 + mediapipe 1.2.3. P
 
 ## Running in Google Colab
 
-From GitHub: open `https://colab.research.google.com/github/xie-2/RPS1_Project/blob/main/RPS1_Project_Report.ipynb`, then Runtime > Run all and allow Google Drive access. If `RPS1_Project` is not already in your Drive, the first cell clones this repository into `MyDrive/RPS1_Project` (this works only while the repository is public; otherwise use the zip steps below).
+From GitHub: open `https://colab.research.google.com/github/xie-2/RPS-1/blob/main/RPS1_Project_Report.ipynb`, then Runtime > Run all and allow Google Drive access. If `RPS1_Project` is not already in your Drive, the first cell clones this repository into `MyDrive/RPS1_Project` (this works only while the repository is public; otherwise use the zip steps below).
 
 From a zip:
 
