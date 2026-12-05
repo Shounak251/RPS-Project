@@ -54,7 +54,7 @@ Camera setup: camera above your side of the table, looking down and forward, top
 | `sample_images/` | five demonstration images + `expected_labels.csv` |
 | `data/rps_test_hands/` | held-out real hand photos (never used for training) |
 | `data/cache/` | cached training landmarks and thumbnails |
-| `data/real_test/` | the team's 32 labelled Stage-1 photos (`images/` + `labels.csv`, resized, metadata removed) |
+| `data/real_test/` | the team's 32 labelled Stage-1 photos (`images/` + `labels.csv`, cropped to hands and table, metadata removed) |
 | `tools/capture_images.py` | webcam helper that saves photos and adds rows to `labels.csv` |
 | `src/` | development sources the notebook was assembled from (not needed to run the notebook) |
 

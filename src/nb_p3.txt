@@ -61,7 +61,7 @@ The five demonstration images and their expected labels are in `sample_images/`.
 
 The five samples are photos taken by the team to match a shot list chosen before any testing. Together they cover the main cases: different pairs where we hold the edge (the project example and the lecture example), the same pair, an identical pair shown by the opponent, and different pairs where the opponent holds the edge. All five were taken in bright light on a dark comforter, from the player's eye level rather than from directly above the table, so the view is more oblique than the setup in Section 3.2.
 
-The pipeline was not tuned on these photos. It finds all four hands and assigns them to the right player in every sample. Samples 3, 4 and 5 are read completely correctly. In samples 1 and 2 the opponent's Paper is read as Scissors, so those two recommendations are computed for a slightly wrong game state. Sections 4.6 and 5.3 analyse why this happens.
+The pipeline was not tuned on these photos. It finds all four hands and assigns them to the right player in every sample. Only sample 4 is read completely correctly. In samples 1 and 2 the opponent's Paper is read as Scissors, in sample 3 both of the opponent's hands are read as Scissors, and in sample 5 our right-hand Rock is read as Scissors. Those four recommendations are therefore computed for a wrong game state. Sections 4.6 and 5.3 analyse why this happens.
 
 <<code>>
 expected = pd.read_csv(SAMPLE_DIR / "expected_labels.csv")
@@ -642,7 +642,7 @@ filename,self_left,self_right,opp_left,opp_right,lighting,background,distance,no
 img_001.jpg,P,S,P,R,daylight,wood table,arm length,
 ```
 
-Our real test set has thirty-two photos of the team playing. Twenty-one were taken on a dark navy comforter and eleven on a speckled kitchen counter with food packages and a pot nearby. Lighting ranges from bright daylight to a dim room, and every photo was taken from the player's eye level. The five demonstration samples are included, which is acceptable because none of these photos was used for training or tuning. The `notes` column records the original photo name, whether it is a sample and any problem with the pose. All labels were recorded by the team. The photos were resized and their metadata, including location, was removed.
+Our real test set has thirty-two photos of the team playing. Twenty-one were taken on a dark navy comforter and eleven on a speckled kitchen counter with food packages and a pot nearby. Lighting ranges from bright daylight to a dim room, and every photo was taken from the player's eye level. The five demonstration samples are included, which is acceptable because none of these photos was used for training or tuning. The `notes` column records the original photo name, whether it is a sample and any problem with the pose. All labels were recorded by the team. Each photo was cropped to the four hands and the surface around them, so no faces or rooms are visible, and its metadata, including location, was removed. For most photos the crop is the detector's four hand boxes plus a margin. Where the detector missed a hand, the box was drawn by eye. Every crop was checked by eye so that no hand was cut.
 
 <<code>>
 REAL_DIR = DATA_DIR / "real_test"
