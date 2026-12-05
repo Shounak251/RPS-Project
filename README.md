@@ -5,8 +5,8 @@ A camera photographs the four Stage-1 hands. MediaPipe finds each hand and its 2
 ## Quick start
 
 ```
-git clone https://github.com/xie-2/RPS-1.git
-cd RPS-1
+git clone https://github.com/Shounak251/RPS-Project.git
+cd RPS-Project
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -19,7 +19,7 @@ Tested with Python 3.13 + mediapipe 0.10.32 and Python 3.12 + mediapipe 1.2.3. P
 
 ## Running in Google Colab
 
-From GitHub: open `https://colab.research.google.com/github/xie-2/RPS-1/blob/main/RPS1_Project_Report.ipynb`, then Runtime > Run all and allow Google Drive access. If `RPS1_Project` is not already in your Drive, the first cell clones this repository into `MyDrive/RPS1_Project` (this works only while the repository is public; otherwise use the zip steps below).
+From GitHub: open `https://colab.research.google.com/github/Shounak251/RPS-Project/blob/main/RPS1_Project_Report.ipynb`, then Runtime > Run all and allow Google Drive access. If `RPS1_Project` is not already in your Drive, the first cell clones this repository into `MyDrive/RPS1_Project` (this works only while the repository is public; otherwise use the zip steps below).
 
 From a zip:
 
@@ -54,7 +54,7 @@ Camera setup: camera above your side of the table, looking down and forward, top
 | `sample_images/` | five demonstration images + `expected_labels.csv` |
 | `data/rps_test_hands/` | held-out real hand photos (never used for training) |
 | `data/cache/` | cached training landmarks and thumbnails |
-| `data/real_test/` | your own labelled Stage-1 photos (`images/` + `labels.csv`) |
+| `data/real_test/` | the team's 32 labelled Stage-1 photos (`images/` + `labels.csv`, resized, metadata removed) |
 | `tools/capture_images.py` | webcam helper that saves photos and adds rows to `labels.csv` |
 | `src/` | development sources the notebook was assembled from (not needed to run the notebook) |
 

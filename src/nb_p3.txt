@@ -59,9 +59,9 @@ def judge_image(path, show=True):
 
 The five demonstration images and their expected labels are in `sample_images/`. Labels follow image position. `self_left` and `self_right` are our hands from left to right, which with our camera setup are our physical left and right hands. `opp_left` and `opp_right` are the opponent's hands from left to right in the image.
 
-> TEAM TODO: the five images currently in `sample_images/` are placeholder composites made from held-out dataset hands, so the notebook runs end to end. Replace them with five photos your team takes with the Section 3.2 setup, keep the file names `sample_1.jpg` to `sample_5.jpg`, and update `expected_labels.csv`. Try to cover the three subgame types and at least one identical pair.
+The five samples are photos taken by the team to match a shot list chosen before any testing. Together they cover the main cases: different pairs where we hold the edge (the project example and the lecture example), the same pair, an identical pair shown by the opponent, and different pairs where the opponent holds the edge. All five were taken in bright light on a dark comforter, from the player's eye level rather than from directly above the table, so the view is more oblique than the setup in Section 3.2.
 
-The placeholders were drawn and checked with an earlier version of the detector that had no noise pre-filter, and the third one needed a second draw. With the deployed detector, sample 1 loses our scissors hand against the wood-grain background. The system then gives no recommendation and states that it found three hands instead of four. We kept this case on purpose, because it shows the intended safe behaviour when perception fails. Section 4.5 measures how often this happens.
+The pipeline was not tuned on these photos. It finds all four hands and assigns them to the right player in every sample. Samples 3, 4 and 5 are read completely correctly. In samples 1 and 2 the opponent's Paper is read as Scissors, so those two recommendations are computed for a slightly wrong game state. Sections 4.6 and 5.3 analyse why this happens.
 
 <<code>>
 expected = pd.read_csv(SAMPLE_DIR / "expected_labels.csv")
@@ -368,7 +368,7 @@ plt.tight_layout(); plt.show()
 <<md>>
 #### 4.4.3 Was the model choice important?
 
-The model was chosen by cross-validation on training data only. For information, the table shows how every candidate does on the test data. A spread inside the confidence intervals means the choice of classifier hardly matters once the features are invariant. That points to detection, not classification, as the part to improve.
+The model was chosen by cross-validation on training data only. For information, the table shows how every candidate does on the test data. A spread inside the confidence intervals means the choice of classifier hardly matters once the features are invariant. On data like this, detection rather than classification is the part to improve. Section 4.6 shows that a change of camera angle changes that.
 
 <<code>>
 rows = []
@@ -642,7 +642,7 @@ filename,self_left,self_right,opp_left,opp_right,lighting,background,distance,no
 img_001.jpg,P,S,P,R,daylight,wood table,arm length,
 ```
 
-> TEAM TODO: collect at least forty labelled photos (more is better) across the conditions you can create: two or three lighting levels, two or more backgrounds, different players' hands, and small tilts. Keep these photos separate from anything you use for tuning. Then rerun this section and write two or three sentences on the results in Section 5.3.
+Our real test set has thirty-two photos of the team playing. Twenty-one were taken on a dark navy comforter and eleven on a speckled kitchen counter with food packages and a pot nearby. Lighting ranges from bright daylight to a dim room, and every photo was taken from the player's eye level. The five demonstration samples are included, which is acceptable because none of these photos was used for training or tuning. The `notes` column records the original photo name, whether it is a sample and any problem with the pose. All labels were recorded by the team. The photos were resized and their metadata, including location, was removed.
 
 <<code>>
 REAL_DIR = DATA_DIR / "real_test"
@@ -680,7 +680,12 @@ else:
         g["scene accuracy"] = g["sum"] / g["count"]
         display(g)
     display(rt)
-    for rgb, scene, r in gallery[:6]:
+    # Every hand: true shape (rows) against predicted shape (columns); '-' = not found or wrong slot
+    truth = [r[s] for _, r in real.iterrows() for s in slots]
+    preds = [scene.labels_by_slot().get(s, "-") for _, scene, _ in gallery for s in slots]
+    display(pd.crosstab(pd.Series(truth, name="true shape"), pd.Series(preds, name="predicted")))
+    order = sorted(range(len(gallery)), key=lambda i: bool(rt["scene_ok"][i]))      # failed scenes first
+    for rgb, scene, r in [gallery[i] for i in order][:8]:
         fig, ax = plt.subplots(figsize=(7, 5)); draw_scene(ax, rgb, scene)
         ax.set_title(f"{r['filename']}  truth: " + " ".join(f"{s}={r[s]}" for s in slots), fontsize=8); plt.show()
 

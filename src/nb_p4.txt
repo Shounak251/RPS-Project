@@ -3,7 +3,7 @@
 
 ### 5.1 Why we chose this approach
 
-The design follows from one observation. Rock, Paper and Scissors are defined by finger geometry, and the hard part of the problem is finding the hands, not naming them. We therefore split perception into a pretrained, general-purpose hand landmark model and a very small classifier on geometric features. The evidence supports that split in three ways.
+The design follows from one observation. Rock, Paper and Scissors are defined by finger geometry, so once a hand's joints are known, naming the shape should be easy. We therefore split perception into a pretrained, general-purpose hand landmark model and a very small classifier on geometric features. The evidence supports that split in three ways.
 
 First, once a hand is detected, classification is essentially solved. All five learned classifiers sit within each other's confidence intervals on held-out hands, at every rotation (Sections 4.4.2 and 4.4.3). Even the one-parameter rule reaches high accuracy. The representation does the work, so the choice of classifier hardly matters. The one-standard-error rule picked a calibrated RBF support vector machine. Logistic regression would have served equally well.
 
@@ -34,20 +34,38 @@ The project did not work on the first attempt, and most of what we learned came 
 
 Strategy. The strategy layer behaves exactly as the theory predicts. LP and closed form agree on all thirty-six subgames. Sampled recommendations match the target probabilities, and the chi-square tests show no evidence of a mismatch. The equilibrium against itself yields the predicted win, tie and loss frequencies. In the payoff tables, nineteen of twenty exact values fall inside the simulated 95 % intervals. One miss in twenty is what 95 % coverage predicts. It is not an error, and it is a useful reminder of what a confidence interval promises. The adaptive-opponent experiment shows the central trade-off. The equilibrium cannot be exploited by a learner, while the "safe" pure strategy loses one third of a point per round to one. Against a predictable opponent, the learner gains what the equilibrium leaves on the table.
 
-Perception. Detection is the weak link at every level. On isolated held-out hands, the miss rate is highest for Scissors and Rock and lowest for Paper. A plausible explanation is that the palm detector relies on palm appearance, which an open hand shows clearly and a fist or a two-finger shape seen from above shows less well. Among detected hands, the few classification errors confuse Rock and Scissors. A fist with a partly raised index finger is ambiguous even to a human. In four-hand scenes, the deployed detector's remaining failures are mainly hands partly outside the frame and hands on wood-grain or cluttered backgrounds. The wood texture is the hardest background, probably because its colour is close to skin tones, which lowers the contrast at the hand outline. The sweeps set the operating envelope. Accuracy is stable for tilts up to about seventy-five degrees, for moderate blur and for hands down to about half of nominal size. Darker images cost a little accuracy, while overexposure costs much more. With the pre-filter, noise now degrades accuracy gradually instead of abruptly. The system fails when hands are close to horizontal, because the orientation rule then becomes a coin flip. The position rule stays correct there, which is why the system warns when the two rules disagree. MediaPipe's handedness label was stable across rotations, but it is not validated for correctness on our data.
+Perception. On the dataset and synthetic tests, detection is the weak link. On isolated held-out hands, the miss rate is highest for Scissors and Rock and lowest for Paper. A plausible explanation is that the palm detector relies on palm appearance, which an open hand shows clearly and a fist or a two-finger shape seen from above shows less well. Among detected hands, the few classification errors confuse Rock and Scissors. A fist with a partly raised index finger is ambiguous even to a human. In four-hand scenes, the deployed detector's remaining failures are mainly hands partly outside the frame and hands on wood-grain or cluttered backgrounds. The wood texture is the hardest background, probably because its colour is close to skin tones, which lowers the contrast at the hand outline. The sweeps set the operating envelope. Accuracy is stable for tilts up to about seventy-five degrees, for moderate blur and for hands down to about half of nominal size. Darker images cost a little accuracy, while overexposure costs much more. With the pre-filter, noise now degrades accuracy gradually instead of abruptly. The system fails when hands are close to horizontal, because the orientation rule then becomes a coin flip. The position rule stays correct there, which is why the system warns when the two rules disagree. MediaPipe's handedness label was stable across rotations, but it is not validated for correctness on our data.
 
 Effect on decisions. At the error rate measured on held-out hands, perception errors cost a negligible amount of expected payoff (Section 4.7). The analysis also shows how the cost grows: roughly linearly with the per-hand error rate. Letting the player confirm their own two shapes removes about half to two thirds of the loss, depending on the opponent, because a misread own hand sends the recommendation to the wrong physical hand. A missed detection is handled differently. The system then reports the problem and gives no recommendation, so the human falls back on their own judgement.
 
 Latency. The whole pipeline needs roughly a fifth of a second per photo on a laptop-class CPU. Detection dominates. Classification and solving add only milliseconds. That is comfortably inside the roughly one-second window between the reveal and the call of "minus one".
 
-> TEAM TODO: after running Section 4.6 on your own photos, add two or three sentences here. Compare the real-photo scene accuracy with the synthetic benchmark, name the conditions that failed most (for example dim light or busy backgrounds), and explain why based on the failure modes above.
+Real photos. On the team's thirty-two photos the pipeline, tuned only on public data, gave these results (Section 4.6):
+
+```
+hands found                        119 / 128   0.930   95% CI [0.872, 0.963]
+hands placed in the right slot     116 / 128   0.906   95% CI [0.843, 0.946]
+shapes correct (misses as errors)  106 / 128   0.828   95% CI [0.753, 0.884]
+scenes fully correct                18 / 32    0.563   95% CI [0.393, 0.718]
+
+scenes fully correct by setting
+  comforter, bright                 10 / 14
+  comforter, dim or medium           5 / 7
+  kitchen counter, bright            1 / 6
+  kitchen counter, dim               2 / 5
+```
+
+The surface mattered far more than the light. On the plain comforter every hand was found, and most scenes were read correctly in bright and dim light alike. On the kitchen counter more than half of the photos lost one or two hands. The opponent stood further back there, so their hands were small, and the speckled counter with packages and a pot is the kind of busy background the synthetic sweeps already flagged as hardest. This agrees with Section 4.5 and shows that the synthetic benchmark predicted the right weak spot.
+
+The second failure mode is classification. Among hands that were found and placed, most misreads turned a Paper or a Rock into Scissors. The likely cause is viewpoint. The training photos look straight down on the hand, while our photos look across the table, so fingers pointing toward the camera appear shortened. MediaPipe's depth estimate then makes some straight fingers look bent, and a hand with two apparently straight fingers is read as Scissors. Most misreads also had a confidence above 0.94, so the reject option did not flag them. The classifier's confidence is not reliable under this kind of domain shift.
 
 Threats to validity.
 
 1. All test hands come from one dataset: a small number of adults, one camera, one lighting rig and similar skin tones. The training and test photos may share people, and the dataset may contain near-duplicate frames. Both make the held-out numbers optimistic.
 2. The synthetic scenes paste cut-out hands onto backgrounds. They lack real shadows, the lighting does not match, the cut-outs leave thin outlines, and the arms end where the source photos ended. They measure robustness to controlled changes, not real-world accuracy. Section 4.6 exists for that reason.
 3. Cross-validated accuracies are so close to one that differences between models are within noise. Model rankings from this data should not be over-interpreted.
-4. The opponent models in the simulations are stylised. Real people adapt, bluff and get tired, which no stationary policy captures.
+4. The real test set is small: thirty-two photos of a few players on two surfaces with one phone, all taken from eye level rather than with the setup of Section 3.2. Its intervals are wide, and it says little about other people, rooms or cameras.
+5. The opponent models in the simulations are stylised. Real people adapt, bluff and get tired, which no stationary policy captures.
 
 ### 5.4 Societal and economic implications
 
@@ -93,10 +111,11 @@ Wider uses of the same ideas. The two halves of this project transfer to setting
 ### 5.5 Recommendations and future work
 
 1. Collect a larger real test set with many participants, cameras and rooms, and report accuracy by condition and by group (Section 4.6 already supports condition columns).
-2. Improve detection, the bottleneck. Options include fine-tuning a palm or hand detector on real four-hand photos, using MediaPipe's video mode with tracking and voting across several frames, and triggering capture automatically when the hands stop moving.
-3. Add a one-key confirmation of the player's own two shapes. Section 4.7 shows this removes a large share of the payoff lost to misreads.
-4. Explore safe exploitation. Mix the equilibrium with a best response to a learned opponent model, and bound the worst-case loss, so the assistant can profit from human patterns [12] without becoming exploitable.
-5. Collect handedness ground truth to validate or retire MediaPipe's label, and calibrate the reject threshold on real photos with a risk-coverage analysis.
+2. Add labelled real photos taken from the players' viewpoint to the classifier's training data, evaluated with leave-one-photo-out cross-validation, and recalibrate its confidence so the reject option catches misreads like the ones in Section 4.6.
+3. Improve detection, the bottleneck in the synthetic tests. Options include fine-tuning a palm or hand detector on real four-hand photos, using MediaPipe's video mode with tracking and voting across several frames, and triggering capture automatically when the hands stop moving.
+4. Add a one-key confirmation of the player's own two shapes. Section 4.7 shows this removes a large share of the payoff lost to misreads.
+5. Explore safe exploitation. Mix the equilibrium with a best response to a learned opponent model, and bound the worst-case loss, so the assistant can profit from human patterns [12] without becoming exploitable.
+6. Collect handedness ground truth to validate or retire MediaPipe's label, and calibrate the reject threshold on real photos with a risk-coverage analysis.
 
 <<md>>
 ## 6. Conclusion
@@ -105,7 +124,7 @@ We built and evaluated a complete AI assistant for Rock-Paper-Scissors-Minus-One
 
 On the theory side, we learned to treat a two-stage game by backward induction, to compute equilibria both in closed form and by linear programming, and to read what an equilibrium does and does not promise. The full solution is compact. Never show identical shapes. Show each mixed pair with probability one third. When the pairs differ, keep the shared shape two times out of three. The player whose unshared shape beats the shared shape holds an edge of one third per round. Seeing in simulation that an equilibrium strategy neither exploits nor can be exploited made the minimax theorem concrete for us.
 
-On the engineering side, the main lesson is that the most visible part of a system is not necessarily the weakest. Classifying hand shapes was easy once we chose invariant features. Finding four hands in a real photo was hard, and only whole-pipeline testing revealed it. Tiled, rotation-aware detection and a simple noise filter turned a system that rarely read a scene correctly into one that usually does. We also learned to evaluate with paired designs and confidence intervals, to test the decision layer separately from perception, and to keep the test data out of every tuning decision.
+On the engineering side, the main lesson is that the most visible part of a system is not necessarily the weakest. On data like the training photos, classifying hand shapes was easy once we chose invariant features, and finding four hands in one scene was the hard part. Only whole-pipeline testing revealed that, and tiled, rotation-aware detection with a simple noise filter turned a system that rarely read a scene correctly into one that usually does. Our own photos then moved the weak point again: on a plain surface every hand was found but a different camera angle caused confident misreads, and on a busy counter the detector missed hands once more. The lesson is that each new kind of data can move the weak point, so a system must be tested on data from its real setting. We also learned to evaluate with paired designs and confidence intervals, to test the decision layer separately from perception, and to keep the test data out of every tuning decision.
 
 Beyond the technical work, we practised planning a multi-part project against a deadline, dividing it into parts that could be tested independently, and documenting failures as carefully as successes.
 

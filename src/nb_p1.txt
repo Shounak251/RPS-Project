@@ -98,7 +98,7 @@ from pathlib import Path
 
 IN_COLAB = "google.colab" in sys.modules
 COLAB_PROJECT = ""     # optional: full path to the RPS1_Project folder if it is not found automatically
-GITHUB_REPO = "https://github.com/xie-2/RPS-1.git"   # cloned into Drive if the folder is not there
+GITHUB_REPO = "https://github.com/Shounak251/RPS-Project.git"   # cloned into Drive if the folder is not there
 
 if IN_COLAB:
     if importlib.util.find_spec("mediapipe") is None:

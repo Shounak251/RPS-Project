@@ -1,1 +1,33 @@
 filename,self_left,self_right,opp_left,opp_right,lighting,background,distance,notes
+real_01.jpg,P,S,P,R,bright,comforter,"player eye level, oblique",IMG_6617; sample_1
+real_02.jpg,R,S,P,S,bright,comforter,"player eye level, oblique",IMG_6618; sample_2; opponent scissors has index finger half bent
+real_03.jpg,R,P,P,R,bright,comforter,"player eye level, oblique",IMG_6619; sample_3
+real_04.jpg,S,R,P,P,bright,comforter,"player eye level, oblique",IMG_6620; sample_4
+real_05.jpg,P,R,S,P,bright,comforter,"player eye level, oblique",IMG_6621; sample_5
+real_06.jpg,P,R,S,R,bright,comforter,"player eye level, oblique",IMG_6622; test; opponent scissors partly hidden
+real_07.jpg,P,S,R,S,bright,comforter,"player eye level, oblique",IMG_6623; test
+real_08.jpg,R,R,P,R,bright,comforter,"player eye level, oblique",IMG_6624; test
+real_09.jpg,P,R,R,P,bright,comforter,"player eye level, oblique",IMG_6625; test
+real_10.jpg,P,S,R,P,bright,comforter,"player eye level, oblique",IMG_6626; test
+real_11.jpg,P,P,R,R,bright,comforter,"player eye level, oblique",IMG_6627; test
+real_12.jpg,S,S,S,R,bright,comforter,"player eye level, oblique",IMG_6628; test; opponent scissors touches your left fingertip
+real_13.jpg,R,R,S,R,bright,comforter,"player eye level, oblique",IMG_6629; test
+real_14.jpg,R,S,R,R,bright,comforter,"player eye level, oblique",IMG_6630; test; your scissors overlaps opponent fist in the image
+real_15.jpg,R,R,S,R,medium,comforter,"player eye level, oblique",IMG_6631; test
+real_16.jpg,R,R,P,R,dim,comforter,"player eye level, oblique",IMG_6632; test; motion blur
+real_17.jpg,R,S,R,P,dim,comforter,"player eye level, oblique",IMG_6633; test
+real_18.jpg,R,S,S,R,dim,comforter,"player eye level, oblique",IMG_6634; test
+real_19.jpg,R,P,P,R,dim,comforter,"player eye level, oblique",IMG_6635; test
+real_20.jpg,P,R,R,P,dim,comforter,"player eye level, oblique",IMG_6636; test
+real_21.jpg,P,S,R,S,dim,comforter,"player eye level, oblique",IMG_6637; test
+real_22.jpg,R,R,S,R,bright,kitchen counter,"player eye level, oblique",IMG_6638; test
+real_23.jpg,S,S,P,R,bright,kitchen counter,"player eye level, oblique",IMG_6639; test
+real_24.jpg,S,P,S,P,bright,kitchen counter,"player eye level, oblique",IMG_6640; test; your left and opponent left scissors are hard to read
+real_25.jpg,P,P,R,S,bright,kitchen counter,"player eye level, oblique",IMG_6641; test
+real_26.jpg,P,R,S,P,bright,kitchen counter,"player eye level, oblique",IMG_6642; test
+real_27.jpg,S,S,R,R,bright,kitchen counter,"player eye level, oblique",IMG_6643; test
+real_28.jpg,R,R,S,R,dim,kitchen counter,"player eye level, oblique",IMG_6644; test
+real_29.jpg,R,P,R,R,dim,kitchen counter,"player eye level, oblique",IMG_6645; test
+real_30.jpg,S,P,R,P,dim,kitchen counter,"player eye level, oblique",IMG_6646; test
+real_31.jpg,S,R,S,R,dim,kitchen counter,"player eye level, oblique",IMG_6647; test
+real_32.jpg,S,S,P,P,dim,kitchen counter,"player eye level, oblique",IMG_6648; test

@@ -6,7 +6,7 @@
 | `drgfreeman_split.csv` | The fixed train/test split (seed 3350) of the 2,136-image balanced selection. |
 | `cache/drgfreeman_train_landmarks.npz` | MediaPipe landmarks of the training split at four rotations (used to train the classifier). |
 | `cache/drgfreeman_train_thumbs.npz` | 64 x 64 grey thumbnails of the training split (used only by the HOG pixel baseline). |
-| `real_test/images/`, `real_test/labels.csv` | The team's own labelled Stage-1 photos (fill in; see Section 4.6 of the notebook). |
+| `real_test/images/`, `real_test/labels.csv` | The team's 32 labelled Stage-1 photos (resized, metadata removed); see Section 4.6 of the notebook. |
 
 ## Attribution and licence
 

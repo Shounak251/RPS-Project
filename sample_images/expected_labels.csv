@@ -1,6 +1,6 @@
 image,self_left,self_right,opp_left,opp_right,description
-sample_1.jpg,P,S,P,R,"placeholder composite, table background"
-sample_2.jpg,R,S,P,S,"placeholder composite, gray background"
-sample_3.jpg,R,P,P,R,"placeholder composite, dark background"
-sample_4.jpg,S,R,P,P,"placeholder composite, green background"
-sample_5.jpg,P,R,S,P,"placeholder composite, clutter background"
+sample_1.jpg,P,S,P,R,"team photo IMG_6617, bright light: different pairs, you hold the edge (project example)"
+sample_2.jpg,R,S,P,S,"team photo IMG_6618, bright light: different pairs, you hold the edge (lecture example)"
+sample_3.jpg,R,P,P,R,"team photo IMG_6619, bright light: same pair, both keep Paper"
+sample_4.jpg,S,R,P,P,"team photo IMG_6620, bright light: opponent shows an identical pair"
+sample_5.jpg,P,R,S,P,"team photo IMG_6621, bright light: different pairs, opponent holds the edge"
